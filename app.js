@@ -57,6 +57,20 @@ let mobileNavOpen = false;
 let toastTimer;
 
 const subjects = ['All', 'Business', 'Computer science', 'Economics', 'Literature', 'Marketing', 'Environmental science', 'Other'];
+const branches = [
+  'Computer Science & Engineering',
+  'Information Technology',
+  'Electronics & Communication',
+  'Electrical Engineering',
+  'Mechanical Engineering',
+  'Civil Engineering',
+  'Business / Management',
+  'Commerce',
+  'Arts / Humanities',
+  'Science',
+  'Other',
+];
+const semesters = Array.from({ length: 8 }, (_, index) => index + 1);
 const currencyInr = (amount) => new Intl.NumberFormat('en-IN', {
   style: 'currency',
   currency: 'INR',
@@ -90,8 +104,9 @@ function mapAssignment(row, profileNames) {
     id: row.id,
     user_id: row.user_id,
     title: row.title,
+    branch: row.branch,
+    semester: row.semester === null ? null : Number(row.semester),
     subject: row.subject,
-    level: row.academic_level,
     description: row.description,
     budget: Number(row.price),
     due: formattedDate(row.submission_date),
@@ -123,7 +138,7 @@ async function loadAssignments() {
   assignmentsLoading = true;
   const { data, error } = await supabase
     .from('assignments')
-    .select('id, user_id, title, subject, academic_level, description, price, submission_date, attachment_url, accepted_by, status, created_at')
+    .select('id, user_id, title, branch, semester, subject, description, price, submission_date, attachment_url, accepted_by, status, created_at')
     .order('created_at', { ascending: false });
   if (error) {
     assignmentsLoading = false;
@@ -197,6 +212,15 @@ const route = () => {
   const path = location.hash.replace(/^#\/?/, '').split(/[?#]/)[0];
   return path || 'home';
 };
+const requestedDestination = () => {
+  const next = new URLSearchParams(location.hash.split('?')[1] || '').get('next');
+  return ['upload', 'dashboard', 'marketplace'].includes(next) ? next : null;
+};
+const authHref = (page) => {
+  const next = requestedDestination();
+  return `#/${page}${next ? `?next=${encodeURIComponent(next)}` : ''}`;
+};
+const postAssignmentHref = () => user ? '#/upload' : '#/login?next=upload';
 const navigate = (path) => {
   location.hash = `/${path}`;
   mobileNavOpen = false;
@@ -241,7 +265,11 @@ function avatar(name, className = '') {
 
 function assignmentCard(item, compact = false) {
   const saved = savedIds.includes(item.id);
-  const canDownload = user?.id === item.user_id || user?.id === item.accepted_by;
+  const canDownload = Boolean(user) && (
+    item.status === 'available'
+    || user.id === item.user_id
+    || user.id === item.accepted_by
+  );
   const action = item.status === 'available'
     ? user?.id === item.user_id
       ? `<button class="button button-outline button-apply" type="button" disabled>Your posting</button>`
@@ -252,11 +280,11 @@ function assignmentCard(item, compact = false) {
   return `<article class="assignment-card ${compact ? 'compact-card' : ''}">
     <div class="card-topline"><span class="assignment-kind ${item.accent}">${escapeHtml(item.tag)}</span>
       <button class="icon-button favorite-button ${saved ? 'is-saved' : ''}" data-action="save" data-id="${escapeHtml(item.id)}" aria-label="${saved ? 'Remove saved assignment' : 'Save assignment'}">${icon('heart', 18)}</button></div>
-    <div class="subject-label">${escapeHtml(item.subject)} <span>·</span> ${escapeHtml(item.level)}</div>
+    <div class="subject-label">${escapeHtml(item.branch || 'Branch not specified')}${item.semester ? ` <span>·</span> Semester ${item.semester}` : ''}</div>
     <h3>${escapeHtml(item.title)}</h3>
     <p class="assignment-description">${escapeHtml(item.description)}</p>
     <div class="card-meta"><span>${icon('clock', 15)} ${escapeHtml(item.due)}</span><span>Posted ${escapeHtml(item.postedAt)}</span><span>${avatar(item.postedBy)} ${escapeHtml(item.postedBy)}</span></div>
-    ${item.attachmentPath ? `<div class="card-file">${icon('file', 15)}<span title="${escapeHtml(item.attachmentName)}">${escapeHtml(item.attachmentName)}</span>${canDownload ? `<button class="text-link" data-action="download-assignment" data-id="${escapeHtml(item.id)}">Download PDF</button>` : ''}</div>` : ''}
+    ${item.attachmentPath ? `<div class="card-file">${icon('file', 15)}<span title="${escapeHtml(item.attachmentName)}">${escapeHtml(item.attachmentName)}</span>${canDownload ? `<button class="text-link" data-action="download-assignment" data-id="${escapeHtml(item.id)}">Download PDF</button>` : item.status === 'available' ? `<a class="text-link" href="#/login">Log in to download</a>` : ''}</div>` : ''}
     <div class="card-bottom"><div><small>Student budget</small><strong>${currencyInr(item.budget)}</strong></div>${action}</div>
   </article>`;
 }
@@ -304,7 +332,7 @@ function homePage() {
 
 function marketplacePage() {
   let visible = assignments.filter((item) => item.status === 'available' && item.submission_date >= localToday());
-  visible = visible.filter((item) => item.title.toLowerCase().includes(searchQuery.toLowerCase()) || item.subject.toLowerCase().includes(searchQuery.toLowerCase()) || item.description.toLowerCase().includes(searchQuery.toLowerCase()));
+  visible = visible.filter((item) => item.title.toLowerCase().includes(searchQuery.toLowerCase()) || item.subject.toLowerCase().includes(searchQuery.toLowerCase()) || item.branch?.toLowerCase().includes(searchQuery.toLowerCase()) || item.description.toLowerCase().includes(searchQuery.toLowerCase()));
   if (selectedSubject !== 'All') visible = visible.filter((item) => item.subject === selectedSubject);
   if (marketplaceTab === 'Saved') visible = visible.filter((item) => savedIds.includes(item.id));
   if (marketplaceTab === 'My assignments') visible = visible.filter((item) => item.user_id === user?.id);
@@ -316,10 +344,10 @@ function marketplacePage() {
     ? second.budget - first.budget
     : second.created - first.created);
   return `${navbar('marketplace')}<main class="content-wrap page-main">
-    <section class="page-heading marketplace-heading"><div><div class="eyebrow">THE ASSIGNLY MARKETPLACE</div><h1>Find your next <span class="heading-accent">good thing.</span></h1><p>Great work starts with a good match. Take a look around.</p></div><a href="#/upload" class="button button-dark">${icon('plus', 17)} Post an assignment</a></section>
+    <section class="page-heading marketplace-heading"><div><div class="eyebrow">THE ASSIGNLY MARKETPLACE</div><h1>Find your next <span class="heading-accent">good thing.</span></h1><p>Great work starts with a good match. Take a look around.</p></div><a href="${postAssignmentHref()}" class="button button-dark">${icon('plus', 17)} Post an assignment</a></section>
     <section class="marketplace-toolbar"><label class="search-field">${icon('search', 19)}<input type="search" id="assignment-search" placeholder="Try a subject, skill, or keyword..." value="${escapeHtml(searchQuery)}" aria-label="Search assignments"/><kbd>⌘ K</kbd></label><button class="button button-soft filter-toggle" data-action="toggle-filters">${icon('filter', 17)} Filters</button></section>
     <div class="marketplace-tabs" role="tablist">${['All assignments', 'Saved', 'My assignments'].map((tab) => `<button role="tab" aria-selected="${marketplaceTab === tab}" class="market-tab ${marketplaceTab === tab ? 'selected' : ''}" data-action="market-tab" data-tab="${tab}">${tab}${tab === 'Saved' && savedIds.length ? `<span class="tab-count">${savedIds.length}</span>` : ''}</button>`).join('')}<span class="results-count">${assignmentsLoading ? 'Loading…' : `${visible.length} opportunities`}</span></div>
-    <div class="marketplace-layout"><aside class="filter-sidebar"><div class="filter-title">Explore by subject <button class="clear-filters" data-action="clear-filters">Clear</button></div><div class="subject-filters">${subjects.map((subject) => `<button class="subject-filter ${selectedSubject === subject ? 'chosen' : ''}" data-action="subject" data-subject="${escapeHtml(subject)}"><span>${escapeHtml(subject)}</span>${subject === 'All' ? `<span class="subject-count">${assignments.filter((item) => item.status === 'available' && item.submission_date >= localToday()).length}</span>` : ''}</button>`).join('')}</div><div class="market-filters"><label>Maximum price (INR)<input id="filter-price" type="number" min="0" placeholder="Any price" value="${escapeHtml(maxPriceFilter)}"/></label><label>Deadline on or before<input id="filter-deadline" type="date" value="${escapeHtml(deadlineFilter)}"/></label></div><div class="sidebar-note"><span class="sidebar-note-icon">${icon('spark', 19)}</span><strong>Have a good one?</strong><p>Share your assignment with a community ready to help.</p><a href="#/upload">Post an assignment ${icon('arrow', 14)}</a></div></aside>
+    <div class="marketplace-layout"><aside class="filter-sidebar"><div class="filter-title">Explore by subject <button class="clear-filters" data-action="clear-filters">Clear</button></div><div class="subject-filters">${subjects.map((subject) => `<button class="subject-filter ${selectedSubject === subject ? 'chosen' : ''}" data-action="subject" data-subject="${escapeHtml(subject)}"><span>${escapeHtml(subject)}</span>${subject === 'All' ? `<span class="subject-count">${assignments.filter((item) => item.status === 'available' && item.submission_date >= localToday()).length}</span>` : ''}</button>`).join('')}</div><div class="market-filters"><label>Maximum price (INR)<input id="filter-price" type="number" min="0" placeholder="Any price" value="${escapeHtml(maxPriceFilter)}"/></label><label>Deadline on or before<input id="filter-deadline" type="date" value="${escapeHtml(deadlineFilter)}"/></label></div><div class="sidebar-note"><span class="sidebar-note-icon">${icon('spark', 19)}</span><strong>Have a good one?</strong><p>Share your assignment with a community ready to help.</p><a href="${postAssignmentHref()}">Post an assignment ${icon('arrow', 14)}</a></div></aside>
       <section class="results-area"><div class="results-toolbar"><span>Showing <strong>${assignmentsLoading ? '…' : visible.length}</strong> thoughtful opportunities</span><label>Sort by <select id="sort-assignments" aria-label="Sort assignments"><option value="recent" ${assignmentSort === 'recent' ? 'selected' : ''}>Most recent</option><option value="budget" ${assignmentSort === 'budget' ? 'selected' : ''}>Highest budget</option></select></label></div>
       <div class="assignment-grid marketplace-grid">${assignmentsLoading ? `<div class="empty-state" role="status"><p>Loading assignments…</p></div>` : assignmentsLoadError ? `<div class="empty-state" role="alert"><h3>Assignments could not be loaded.</h3><p>${escapeHtml(assignmentsLoadError)}</p><button class="button button-outline" data-action="reload-assignments">Try again</button></div>` : visible.length ? visible.map((item) => assignmentCard(item)).join('') : `<div class="empty-state"><span class="empty-icon">${icon(marketplaceTab === 'Saved' ? 'heart' : 'search', 25)}</span><h3>${marketplaceTab === 'Saved' ? 'Nothing saved just yet.' : 'No matches this time.'}</h3><p>${marketplaceTab === 'Saved' ? 'Tap the heart on an assignment to keep it close.' : 'Try a different search or clear your filters to see more.'}</p><button class="button button-outline" data-action="clear-filters">Show all assignments</button></div>`}</div></section></div></main>${footer()}`;
 }
@@ -353,12 +381,13 @@ function authPage(mode) {
   } else if (reset) {
     fields = `${passwordField('password', 'New password')}${passwordField('confirmPassword', 'Confirm new password')}`;
   } else {
-    fields = `${emailField}${passwordField('password', 'Password')}<div class="form-utility"><label class="checkbox-label"><input name="remember" type="checkbox" checked/><span>Remember me</span></label><a href="#/forgot-password">Forgot password?</a></div>`;
+    fields = `${emailField}${passwordField('password', 'Password')}<div class="form-utility"><label class="checkbox-label"><input name="remember" type="checkbox" checked/><span>Remember me</span></label><a href="${authHref('forgot-password')}">Forgot password?</a></div>`;
   }
   const buttonText = signup ? 'Create your account' : forgot ? 'Send reset link' : reset ? 'Update password' : 'Log in';
   return `<main class="auth-layout"><section class="auth-panel"><a class="brand auth-brand" href="#/home"><span class="brand-mark">a<span>.</span></span><span class="brand-name">ASSIGNLY</span></a><div class="auth-content"><div class="eyebrow">${eyebrow}</div><h1>${heading}</h1><p>${intro}</p>
+    ${requestedDestination() === 'upload' && mode === 'login' ? `<p class="field-hint" role="status">Log in to post your assignment. After login, you’ll return to the posting form.</p>` : ''}
     <form id="auth-form" class="auth-form" data-mode="${mode}">${fields}<button class="button button-dark button-large auth-submit" type="submit">${buttonText} ${icon('arrowUpRight', 17)}</button>${!signup && !forgot && !reset ? `<div class="auth-divider"><span></span> OR CONTINUE WITH <span></span></div><button type="button" class="social-button" data-action="social-login"><span class="google-g">G</span> Continue with Google</button>` : ''}</form>
-    <p class="auth-switch">${forgot || reset ? 'Remembered your password?' : signup ? 'Already part of the crew?' : 'New around here?'} <a href="#/${signup || forgot || reset ? 'login' : 'signup'}">${signup || forgot || reset ? 'Log in' : 'Create an account'}</a></p>${!forgot && !reset ? `<p class="auth-terms">By continuing, you agree to our <a href="#/home">Terms</a> and <a href="#/home">Privacy Policy</a>.</p>` : ''}</div><a class="auth-back" href="#/home">← Back to ASSIGNLY</a></section>
+    <p class="auth-switch">${forgot || reset ? 'Remembered your password?' : signup ? 'Already part of the crew?' : 'New around here?'} <a href="${authHref(signup || forgot || reset ? 'login' : 'signup')}">${signup || forgot || reset ? 'Log in' : 'Create an account'}</a></p>${!forgot && !reset ? `<p class="auth-terms">By continuing, you agree to our <a href="#/home">Terms</a> and <a href="#/home">Privacy Policy</a>.</p>` : ''}</div><a class="auth-back" href="#/home">← Back to ASSIGNLY</a></section>
     <aside class="auth-visual"><div class="auth-orb"></div><div class="auth-visual-copy"><span class="eyebrow">GOOD WORK, GOOD PEOPLE</span><h2>Make space<br/>for a little <i>more.</i></h2><p>Not everything has to be figured out alone.</p><div class="auth-quote"><div class="quote-stars">★★★★★</div><p>“I found the right help and a community that genuinely wants me to do well.”</p><div class="quote-person">${avatar('Maya R.')}<span><strong>Maya R.</strong><small>ASSIGNLY member</small></span></div></div></div><div class="auth-decoration">a<span>.</span></div><div class="auth-visual-footer">A LITTLE HELP GOES A LONG WAY.</div></aside></main>`;
 }
 
@@ -366,12 +395,45 @@ function uploadPage() {
   return `${navbar('')}<main class="content-wrap page-main narrow-main"><a class="back-link" href="#/marketplace">← Back to marketplace</a><section class="page-heading upload-heading"><div><div class="eyebrow">SHARE WHAT YOU’RE WORKING ON</div><h1>Post an <span class="heading-accent">assignment.</span></h1><p>Tell the community a little about what you need. A good match is just around the corner.</p></div></section>
     <form id="upload-form" class="upload-form"><div class="form-section-title"><span>01</span><div><h2>The essentials</h2><p>Start with the details that make a great first impression.</p></div></div>
       <label>Assignment title<input name="title" type="text" placeholder="e.g. Consumer behavior case study" required maxlength="120"/></label>
-      <div class="form-row"><label>Subject<select name="subject" required><option value="">Choose a subject</option>${subjects.slice(1).map((subject) => `<option value="${escapeHtml(subject)}">${escapeHtml(subject)}</option>`).join('')}</select></label><label>Academic level<select name="level" required><option value="">Choose a level</option><option>High school</option><option>Undergraduate</option><option>Graduate</option><option>Professional</option></select></label></div>
+      <div class="form-row"><label>Branch<select name="branch" required><option value="">Select a branch</option>${branches.map((branch) => `<option value="${escapeHtml(branch)}">${escapeHtml(branch)}</option>`).join('')}</select></label><label>Semester<select name="semester" required><option value="">Select a semester</option>${semesters.map((semester) => `<option value="${semester}">Semester ${semester}</option>`).join('')}</select></label></div>
+      <label>Subject<select name="subject" required><option value="">Choose a subject</option>${subjects.slice(1).map((subject) => `<option value="${escapeHtml(subject)}">${escapeHtml(subject)}</option>`).join('')}</select></label>
       <label>What do you need help with?<textarea name="description" placeholder="Share the goals, key requirements, or anything else that will help the right person understand your assignment." rows="5" required maxlength="600"></textarea><span class="field-hint">A few thoughtful details help you find a better match.</span></label>
       <div class="form-section-title form-section-spaced"><span>02</span><div><h2>Set the details</h2><p>Set a fair budget and let everyone know when it’s due.</p></div></div>
       <div class="form-row"><label>Fixed price (INR) <span class="input-with-prefix"><span>₹</span><input name="price" type="number" min="1" max="1000000" step="0.01" placeholder="e.g. 1500" required/></span></label><label>Submission deadline<input name="submission_date" type="date" min="${localToday()}" required/></label></div>
       <label>Assignment brief (PDF)<span class="upload-dropzone"><input type="file" name="brief" accept="application/pdf,.pdf" data-action="file-upload" aria-label="Upload assignment brief PDF" required/><span class="upload-icon">${icon('upload', 21)}</span><strong>Drop a PDF here, or <u>browse</u></strong><small>PDF only · Up to 10 MB</small></span></label>
-      <div class="upload-footer"><span>${icon('check', 16)} Your assignment will be shared with the ASSIGNLY community.</span><button class="button button-dark button-large" type="submit">Post assignment ${icon('arrowUpRight', 17)}</button></div></form></main>${footer()}`;
+      <div class="upload-footer"><span>${icon('check', 16)} Your assignment will be shared with the ASSIGNLY community.</span><div class="upload-submit-group"><button class="button button-dark button-large" type="submit"><span data-submit-label data-default-label="Post assignment">Post assignment</span> ${icon('arrowUpRight', 17)}</button>${uploadProgressMarkup()}</div></div></form></main>${footer()}`;
+}
+
+function uploadProgressMarkup() {
+  return '<div class="upload-progress" hidden role="status" aria-live="polite"><span class="upload-progress-message"></span><span class="upload-progress-track"><span></span></span></div>';
+}
+
+function beginFileSubmission(form, message) {
+  if (form.dataset.submitting === 'true') return false;
+  form.dataset.submitting = 'true';
+  form.setAttribute('aria-busy', 'true');
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  button.querySelector('[data-submit-label]').textContent = 'Please wait…';
+  updateFileSubmissionProgress(form, message);
+  return true;
+}
+
+function updateFileSubmissionProgress(form, message) {
+  const progress = form.querySelector('.upload-progress');
+  progress.querySelector('.upload-progress-message').textContent = message;
+  progress.hidden = false;
+}
+
+function endFileSubmission(form) {
+  form.dataset.submitting = 'false';
+  form.removeAttribute('aria-busy');
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = false;
+  button.querySelector('[data-submit-label]').textContent = button.querySelector('[data-submit-label]').dataset.defaultLabel;
+  const progress = form.querySelector('.upload-progress');
+  progress.hidden = true;
+  progress.querySelector('.upload-progress-message').textContent = '';
 }
 
 function localToday() {
@@ -382,7 +444,7 @@ function localToday() {
 
 function dashboardAssignmentRows(items) {
   return items.length
-    ? `<div class="own-assignment-list">${items.map((item) => `<article class="own-assignment"><span class="mini-art mini-${item.accent}">${icon('file', 20)}</span><div><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.subject)} · Due ${escapeHtml(item.due)}</small></div><span class="own-budget">${currencyInr(item.budget)}</span><span class="post-status">${escapeHtml(item.status.replaceAll('_', ' ').toUpperCase())}</span>${item.attachmentPath && (item.user_id === user.id || item.accepted_by === user.id) ? `<button class="text-link" data-action="download-assignment" data-id="${escapeHtml(item.id)}">Original PDF</button>` : ''}${submissionControls(item)}</article>`).join('')}</div>`
+    ? `<div class="own-assignment-list">${items.map((item) => `<article class="own-assignment"><span class="mini-art mini-${item.accent}">${icon('file', 20)}</span><div><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml([item.branch, item.semester ? `Semester ${item.semester}` : null, item.subject, `Due ${item.due}`].filter(Boolean).join(' · '))}</small></div><span class="own-budget">${currencyInr(item.budget)}</span><span class="post-status">${escapeHtml(item.status.replaceAll('_', ' ').toUpperCase())}</span>${item.attachmentPath && (item.user_id === user.id || item.accepted_by === user.id) ? `<button class="text-link" data-action="download-assignment" data-id="${escapeHtml(item.id)}">Original PDF</button>` : ''}${submissionControls(item)}</article>`).join('')}</div>`
     : `<div class="dashboard-empty post-empty"><span>${icon('file', 20)}</span><div><strong>Nothing here yet.</strong><p>Assignments will appear here as you use the marketplace.</p></div></div>`;
 }
 
@@ -395,7 +457,7 @@ function submissionControls(item) {
     return `<div class="submission-actions"><span class="submission-file">${escapeHtml(submission.fileName)}</span><button class="text-link" data-action="download-submission" data-id="${escapeHtml(item.id)}">Download submission</button><button class="button button-outline button-apply" data-action="review-submission" data-id="${escapeHtml(submission.id)}" data-approved="false">Request revision</button><button class="button button-dark button-apply" data-action="review-submission" data-id="${escapeHtml(submission.id)}" data-approved="true">Approve</button></div>`;
   }
   if (isAssignee && ['accepted', 'revision_requested'].includes(item.status)) {
-    return `<form class="submission-form" data-assignment-id="${escapeHtml(item.id)}"><label>Completed PDF<input type="file" name="submission" accept="application/pdf,.pdf" data-action="submission-file" required/></label><button class="button button-dark button-apply" type="submit">Submit PDF</button></form>`;
+    return `<form class="submission-form" data-assignment-id="${escapeHtml(item.id)}"><label>Completed PDF<input type="file" name="submission" accept="application/pdf,.pdf" data-action="submission-file" required/></label><button class="button button-dark button-apply" type="submit"><span data-submit-label data-default-label="Submit PDF">Submit PDF</span></button>${uploadProgressMarkup()}</form>`;
   }
   if (submission) {
     return `<span class="submission-file">${escapeHtml(submission.fileName)} · ${escapeHtml(submission.status.replaceAll('_', ' '))}</span>`;
@@ -409,12 +471,18 @@ function dashboardPage() {
   const availableAssignments = assignments.filter((item) => item.status === 'available' && item.submission_date >= localToday() && item.user_id !== user.id);
   const submittedAssignments = assignments.filter((item) => item.status === 'submitted' && (item.user_id === user.id || item.accepted_by === user.id));
   const completedAssignments = assignments.filter((item) => item.status === 'completed' && (item.user_id === user.id || item.accepted_by === user.id));
+  const approvedEarnings = completedAssignments
+    .filter((item) => item.accepted_by === user.id)
+    .reduce((total, item) => total + item.budget, 0);
+  const approvedRewards = completedAssignments
+    .filter((item) => item.user_id === user.id)
+    .reduce((total, item) => total + item.budget, 0);
   const saved = assignments.filter((item) => savedIds.includes(item.id));
   return `${navbar('')}<main class="content-wrap page-main dashboard-main"><section class="dashboard-welcome"><div class="welcome-copy"><div class="eyebrow">YOUR ASSIGNLY SPACE</div><h1>Hey, ${escapeHtml(user.name.split(' ')[0])}. <span class="heading-accent">You’re right on track.</span></h1><p>A little progress is still progress. Here’s where you’re at.</p></div><div class="welcome-avatar">${escapeHtml(initials(user.name))}</div></section>
-    <section class="dashboard-stats"><article class="stat-card stat-mint"><span class="stat-icon">${icon('file', 21)}</span><span class="stat-label">Assignments posted</span><strong>${myAssignments.length.toString().padStart(2, '0')}</strong><span class="stat-foot">Your ideas in motion</span></article><article class="stat-card stat-lavender"><span class="stat-icon">${icon('users', 21)}</span><span class="stat-label">Assignments accepted</span><strong>${acceptedAssignments.length.toString().padStart(2, '0')}</strong><span class="stat-foot">Work you’ve taken on</span></article><article class="stat-card stat-peach"><span class="stat-icon">${icon('search', 21)}</span><span class="stat-label">Available assignments</span><strong>${availableAssignments.length.toString().padStart(2, '0')}</strong><span class="stat-foot">Open to accept</span></article><article class="stat-card stat-lavender"><span class="stat-icon">${icon('check', 21)}</span><span class="stat-label">Assignments completed</span><strong>${completedAssignments.length.toString().padStart(2, '0')}</strong><span class="stat-foot">Approved submissions</span></article></section>
+    <section class="dashboard-stats"><article class="stat-card stat-mint"><span class="stat-icon">${icon('file', 21)}</span><span class="stat-label">Assignments posted</span><strong>${myAssignments.length.toString().padStart(2, '0')}</strong><span class="stat-foot">Your ideas in motion</span></article><article class="stat-card stat-lavender"><span class="stat-icon">${icon('users', 21)}</span><span class="stat-label">Assignments accepted</span><strong>${acceptedAssignments.length.toString().padStart(2, '0')}</strong><span class="stat-foot">Work you’ve taken on</span></article><article class="stat-card stat-peach"><span class="stat-icon">${icon('search', 21)}</span><span class="stat-label">Available assignments</span><strong>${availableAssignments.length.toString().padStart(2, '0')}</strong><span class="stat-foot">Open to accept</span></article><article class="stat-card stat-lavender"><span class="stat-icon">${icon('check', 21)}</span><span class="stat-label">Assignments completed</span><strong>${completedAssignments.length.toString().padStart(2, '0')}</strong><span class="stat-foot">Approved submissions</span></article><article class="stat-card stat-mint"><span class="stat-icon">${icon('wallet', 21)}</span><span class="stat-label">Approved earnings</span><strong class="stat-amount">${currencyInr(approvedEarnings)}</strong><span class="stat-foot">Completed work value · payout not processed</span></article><article class="stat-card stat-peach"><span class="stat-icon">${icon('wallet', 21)}</span><span class="stat-label">Rewards approved</span><strong class="stat-amount">${currencyInr(approvedRewards)}</strong><span class="stat-foot">Completed posted work · payout not processed</span></article></section>
     <section class="dashboard-columns"><div class="dashboard-section"><div class="section-heading compact-heading"><div><div class="eyebrow">ON YOUR RADAR</div><h2>Saved for later</h2></div><a class="arrow-link" href="#/marketplace">Explore more ${icon('arrowUpRight', 16)}</a></div>${saved.length ? `<div class="assignment-grid dashboard-cards">${saved.slice(0, 2).map((item) => assignmentCard(item, true)).join('')}</div>` : `<div class="dashboard-empty"><span>${icon('heart', 20)}</span><div><strong>Nothing saved just yet.</strong><p>Keep an eye out for something that feels right.</p></div><a href="#/marketplace">Explore the marketplace ${icon('arrow', 14)}</a></div>`}</div>
-      <aside class="dashboard-aside"><div class="aside-card"><div class="aside-card-icon">${icon('plus', 19)}</div><h3>Have a project in mind?</h3><p>Find the right person to help you bring it to life.</p><a class="button button-dark button-small" href="#/upload">Post an assignment ${icon('arrowUpRight', 14)}</a></div><div class="aside-help"><span>${icon('spark', 17)}</span><p>A great match starts with a clear brief. <a href="#/upload">Here’s a good place to start.</a></p></div></aside></section>
-    <section class="your-posts"><div class="section-heading compact-heading"><div><div class="eyebrow">WHAT YOU’VE PUT OUT THERE</div><h2>My uploaded assignments</h2></div><a href="#/upload" class="button button-outline button-small">${icon('plus', 15)} New assignment</a></div>${dashboardAssignmentRows(myAssignments)}</section>
+      <aside class="dashboard-aside"><div class="aside-card"><div class="aside-card-icon">${icon('plus', 19)}</div><h3>Have a project in mind?</h3><p>Find the right person to help you bring it to life.</p><a class="button button-dark button-small" href="${postAssignmentHref()}">Post an assignment ${icon('arrowUpRight', 14)}</a></div><div class="aside-help"><span>${icon('spark', 17)}</span><p>A great match starts with a clear brief. <a href="${postAssignmentHref()}">Here’s a good place to start.</a></p></div></aside></section>
+    <section class="your-posts"><div class="section-heading compact-heading"><div><div class="eyebrow">WHAT YOU’VE PUT OUT THERE</div><h2>My uploaded assignments</h2></div><a href="${postAssignmentHref()}" class="button button-outline button-small">${icon('plus', 15)} New assignment</a></div>${dashboardAssignmentRows(myAssignments)}</section>
     <section class="your-posts"><div class="section-heading compact-heading"><div><div class="eyebrow">WORK YOU’VE TAKEN ON</div><h2>My accepted assignments</h2></div><a href="#/marketplace" class="arrow-link">Browse available work ${icon('arrowUpRight', 16)}</a></div>${dashboardAssignmentRows(acceptedAssignments)}</section>
     <section class="your-posts"><div class="section-heading compact-heading"><div><div class="eyebrow">OPEN OPPORTUNITIES</div><h2>Available assignments (${availableAssignments.length})</h2></div><a href="#/marketplace" class="arrow-link">Explore marketplace ${icon('arrowUpRight', 16)}</a></div>${dashboardAssignmentRows(availableAssignments.slice(0, 5))}</section>
     <section class="your-posts"><div class="section-heading compact-heading"><div><div class="eyebrow">SUBMISSION STATUS</div><h2>Submitted assignments (${submittedAssignments.length})</h2></div></div>${dashboardAssignmentRows(submittedAssignments)}</section>
@@ -448,8 +516,13 @@ function requireSupabase() {
 }
 
 async function validatePdf(file) {
-  if (file.type !== 'application/pdf' || !file.name.toLowerCase().endsWith('.pdf')) return false;
+  if (!isPdfFile(file)) return false;
   return (await file.slice(0, 5).text()) === '%PDF-';
+}
+
+function isPdfFile(file) {
+  return file.name.toLowerCase().endsWith('.pdf')
+    && (!file.type || file.type === 'application/pdf');
 }
 
 async function removeAssignmentDraft(assignmentId, storagePath) {
@@ -466,53 +539,55 @@ async function removeAssignmentDraft(assignmentId, storagePath) {
 async function handleUploadSubmit(form) {
   if (!requireSupabase()) return;
   if (!user) {
-    showToast('Log in before posting an assignment.');
-    navigate('login');
+    showToast('Log in before posting an assignment. You’ll return here after login.');
+    navigate('login?next=upload');
     return;
   }
+  if (!beginFileSubmission(form, 'Checking your PDF…')) return;
 
-  const values = new FormData(form);
-  const title = String(values.get('title') || '').trim();
-  const subject = String(values.get('subject') || '');
-  const level = String(values.get('level') || '');
-  const description = String(values.get('description') || '').trim();
-  const price = Number(values.get('price'));
-  const submissionDate = String(values.get('submission_date') || '');
-  const file = values.get('brief');
-
-  if (!title || !subject || !level || !description || !Number.isFinite(price) || price <= 0 || !submissionDate) {
-    showToast('Please complete each field with a valid price and deadline.');
-    return;
-  }
-  if (!(file instanceof File) || !file.name) {
-    showToast('Choose the assignment PDF before posting.');
-    return;
-  }
-  if (!(await validatePdf(file))) {
-    showToast('Choose a valid PDF file.');
-    return;
-  }
-  if (file.size > 10 * 1024 * 1024) {
-    showToast('The PDF must be 10 MB or smaller.');
-    return;
-  }
-  if (submissionDate < localToday()) {
-    showToast('Choose a deadline that is today or later.');
-    return;
-  }
-
-  const submitButton = form.querySelector('button[type="submit"]');
-  submitButton.disabled = true;
   let assignmentId;
   let storagePath;
   try {
+    const values = new FormData(form);
+    const title = String(values.get('title') || '').trim();
+    const branch = String(values.get('branch') || '');
+    const semester = Number(values.get('semester'));
+    const subject = String(values.get('subject') || '');
+    const description = String(values.get('description') || '').trim();
+    const price = Number(values.get('price'));
+    const submissionDate = String(values.get('submission_date') || '');
+    const file = values.get('brief');
+
+    if (!title || !branch || !Number.isInteger(semester) || semester < 1 || semester > 8 || !subject || !description || !Number.isFinite(price) || price <= 0 || !submissionDate) {
+      showToast('Please choose a branch, semester, subject, and complete each required field.');
+      return;
+    }
+    if (!(file instanceof File) || !file.name) {
+      showToast('Choose the assignment PDF before posting.');
+      return;
+    }
+    if (!(await validatePdf(file))) {
+      showToast('Choose a valid PDF file.');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      showToast('The PDF must be 10 MB or smaller.');
+      return;
+    }
+    if (submissionDate < localToday()) {
+      showToast('Choose a deadline that is today or later.');
+      return;
+    }
+
+    updateFileSubmissionProgress(form, 'Saving assignment details…');
     const { data: assignment, error: insertError } = await supabase
       .from('assignments')
       .insert({
         user_id: user.id,
         title,
+        branch,
+        semester,
         subject,
-        academic_level: level,
         description,
         price,
         submission_date: submissionDate,
@@ -528,11 +603,13 @@ async function handleUploadSubmit(form) {
       .replace(/^\.+/, '')
       .slice(-100) || 'assignment.pdf';
     storagePath = `${user.id}/${assignmentId}/${crypto.randomUUID()}-${safeFileName}`;
+    updateFileSubmissionProgress(form, 'Uploading assignment PDF…');
     const { error: uploadError } = await supabase.storage
       .from('assignment-files')
       .upload(storagePath, file, { contentType: 'application/pdf', upsert: false });
     if (uploadError) throw uploadError;
 
+    updateFileSubmissionProgress(form, 'Finishing your post…');
     const { error: updateError } = await supabase
       .from('assignments')
       .update({ attachment_url: storagePath })
@@ -547,7 +624,7 @@ async function handleUploadSubmit(form) {
     if (assignmentId) await removeAssignmentDraft(assignmentId, storagePath);
     showToast(error.message || 'The assignment could not be posted. Please try again.');
   } finally {
-    submitButton.disabled = false;
+    endFileSubmission(form);
   }
 }
 
@@ -582,8 +659,12 @@ async function downloadAssignment(assignmentId) {
     showToast('The assignment PDF is not available.');
     return;
   }
-  if (!user || (user.id !== assignment.user_id && user.id !== assignment.accepted_by)) {
-    showToast('Only the assignment owner and assigned student can download this PDF.');
+  if (!user || (
+    assignment.status !== 'available'
+    && user.id !== assignment.user_id
+    && user.id !== assignment.accepted_by
+  )) {
+    showToast('Log in to preview available assignment PDFs. Only assignment participants can access PDFs after acceptance.');
     return;
   }
   const { data, error } = await supabase.storage
@@ -603,25 +684,24 @@ async function downloadAssignment(assignmentId) {
 
 async function submitAssignmentFile(form) {
   if (!requireSupabase()) return;
+  if (!beginFileSubmission(form, 'Checking your PDF…')) return;
   const assignmentId = form.dataset.assignmentId;
-  const file = new FormData(form).get('submission');
-  if (!(file instanceof File) || !file.name) {
-    showToast('Choose a completed assignment PDF to submit.');
-    return;
-  }
-  if (!(await validatePdf(file))) {
-    showToast('Choose a valid PDF file.');
-    return;
-  }
-  if (file.size > 10 * 1024 * 1024) {
-    showToast('The PDF must be 10 MB or smaller.');
-    return;
-  }
-
-  const button = form.querySelector('button[type="submit"]');
-  button.disabled = true;
   let storagePath;
   try {
+    const file = new FormData(form).get('submission');
+    if (!(file instanceof File) || !file.name) {
+      showToast('Choose a completed assignment PDF to submit.');
+      return;
+    }
+    if (!(await validatePdf(file))) {
+      showToast('Choose a valid PDF file.');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      showToast('The PDF must be 10 MB or smaller.');
+      return;
+    }
+
     const assignment = assignments.find((item) => item.id === assignmentId);
     if (!assignment || assignment.accepted_by !== user?.id || !['accepted', 'revision_requested'].includes(assignment.status)) {
       throw new Error('You are no longer authorized to submit work for this assignment.');
@@ -631,11 +711,13 @@ async function submitAssignmentFile(form) {
       .replace(/^\.+/, '')
       .slice(-100) || 'submission.pdf';
     storagePath = `${user.id}/${assignmentId}/${crypto.randomUUID()}-${safeFileName}`;
+    updateFileSubmissionProgress(form, 'Uploading completed PDF…');
     const { error: uploadError } = await supabase.storage
       .from('submission-files')
       .upload(storagePath, file, { contentType: 'application/pdf', upsert: false });
     if (uploadError) throw uploadError;
 
+    updateFileSubmissionProgress(form, 'Submitting for review…');
     const { error: submitError } = await supabase.rpc('submit_assignment', {
       p_assignment_id: assignmentId,
       p_file_url: storagePath,
@@ -654,7 +736,7 @@ async function submitAssignmentFile(form) {
     }
     showToast(error.message || 'The submission could not be uploaded.');
   } finally {
-    button.disabled = false;
+    endFileSubmission(form);
   }
 }
 
@@ -728,10 +810,10 @@ async function handleAuthSubmit(form) {
       if (data.session && data.user) {
         await loadProfile(data.user);
         showToast(`Welcome to ASSIGNLY, ${name.split(' ')[0]}!`);
-        navigate('dashboard');
+        navigate(requestedDestination() || 'dashboard');
       } else {
         showToast('Your account was created. Check your email to verify it, then log in.');
-        navigate('login');
+        navigate(authHref('login').replace(/^#\//, ''));
       }
     } else if (mode === 'login') {
       setRememberSession(values.get('remember') === 'on');
@@ -739,7 +821,7 @@ async function handleAuthSubmit(form) {
       if (error) throw error;
       await loadProfile(data.user);
       showToast(`Welcome back, ${user.name.split(' ')[0]}!`);
-      navigate('dashboard');
+      navigate(requestedDestination() || 'dashboard');
     } else if (mode === 'forgot-password') {
       const { error } = await supabase.auth.resetPasswordForEmail(email, {
         redirectTo: `${window.location.origin}${window.location.pathname}`,
@@ -755,7 +837,7 @@ async function handleAuthSubmit(form) {
       if (!data.user) throw new Error('The password was not updated. Please request a new reset link.');
       await loadProfile(data.user);
       showToast('Your password has been updated.');
-      navigate('dashboard');
+      navigate(requestedDestination() || 'dashboard');
     }
   } catch (error) {
     console.error('Authentication request failed.', error);
@@ -876,7 +958,8 @@ function render() {
     return;
   }
   if ((current === 'dashboard' || current === 'upload') && !user) {
-    navigate('login');
+    if (current === 'upload') showToast('Log in to post an assignment. You’ll return to the form after login.');
+    navigate(`login${current === 'upload' ? '?next=upload' : ''}`);
     return;
   }
   if (current === 'marketplace') app.innerHTML = marketplacePage();
@@ -955,7 +1038,7 @@ document.addEventListener('change', (event) => {
     render();
   } else if (['file-upload', 'submission-file'].includes(event.target.dataset.action)) {
     const file = event.target.files[0];
-    if (file && (file.type !== 'application/pdf' || !file.name.toLowerCase().endsWith('.pdf'))) {
+    if (file && !isPdfFile(file)) {
       event.target.value = '';
       showToast('Only PDF files are accepted.');
     } else if (file && file.size > 10 * 1024 * 1024) {
