@@ -1,3 +1,4 @@
+(() => {
 const iconPaths = {
   arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
   arrowUpRight: '<path d="M7 17 17 7M7 7h10v10"/>',
@@ -19,15 +20,6 @@ const iconPaths = {
 };
 
 const icon = (name, size = 20) => `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${iconPaths[name] || iconPaths.spark}</svg>`;
-const starterAssignments = [
-  { id: 'a1', title: 'Behavioral Economics: The Nudge Theory', subject: 'Economics', level: 'Undergraduate', due: '2 days left', budget: 120, description: 'A concise analysis of how choice architecture can influence consumer decision-making. Include two real-world examples and supporting research.', postedBy: 'Maya R.', tag: 'Research paper', accent: 'lavender', created: Date.now() - 15000 },
-  { id: 'a2', title: 'Designing a Sustainable Supply Chain', subject: 'Business', level: 'Graduate', due: '4 days left', budget: 180, description: 'Map a sustainable supply chain for a direct-to-consumer brand, with clear recommendations and a short implementation plan.', postedBy: 'Jordan K.', tag: 'Case study', accent: 'peach', created: Date.now() - 34000 },
-  { id: 'a3', title: 'Neural Networks & Image Classification', subject: 'Computer science', level: 'Undergraduate', due: '3 days left', budget: 220, description: 'Explain a convolutional neural network pipeline for image classification, from preprocessing through model evaluation.', postedBy: 'Ethan W.', tag: 'Technical report', accent: 'mint', created: Date.now() - 52000 },
-  { id: 'a4', title: 'Modernism in 20th-Century Poetry', subject: 'Literature', level: 'Undergraduate', due: '1 week left', budget: 95, description: 'Compare the use of imagery in two modernist poems and connect the work to its historical context.', postedBy: 'Leah P.', tag: 'Essay', accent: 'blue', created: Date.now() - 78000 },
-  { id: 'a5', title: 'The Future of Renewable Energy', subject: 'Environmental science', level: 'Graduate', due: '5 days left', budget: 160, description: 'Review emerging renewable technologies and evaluate the policy and infrastructure needed to scale them.', postedBy: 'Noah B.', tag: 'Research paper', accent: 'mint', created: Date.now() - 99000 },
-  { id: 'a6', title: 'Consumer Behavior: A Brand Audit', subject: 'Marketing', level: 'Undergraduate', due: '6 days left', budget: 140, description: 'Audit a brand’s digital presence and apply consumer behavior frameworks to three opportunities for growth.', postedBy: 'Olivia D.', tag: 'Presentation', accent: 'lavender', created: Date.now() - 121000 },
-];
-
 const readStore = (key, fallback) => {
   try {
     const value = localStorage.getItem(key);
@@ -46,16 +38,161 @@ const saveStore = (key, value) => {
   }
 };
 
-let assignments = readStore('assignlyAssignments', starterAssignments);
+let assignments = [];
+let submissions = [];
 let savedIds = readStore('assignlySaved', []);
-let user = readStore('assignlyUser', { name: 'Alex Morgan', email: 'alex.morgan@email.com' });
+let user = null;
+let supabase = null;
+let setRememberSession = () => {};
+let authReady = false;
+let assignmentsLoading = true;
+let assignmentsLoadError = '';
 let selectedSubject = 'All';
 let searchQuery = '';
 let marketplaceTab = 'All assignments';
+let assignmentSort = 'recent';
+let maxPriceFilter = '';
+let deadlineFilter = '';
 let mobileNavOpen = false;
 let toastTimer;
 
-const subjects = ['All', 'Business', 'Computer science', 'Economics', 'Literature', 'Marketing', 'Environmental science'];
+const subjects = ['All', 'Business', 'Computer science', 'Economics', 'Literature', 'Marketing', 'Environmental science', 'Other'];
+const currencyInr = (amount) => new Intl.NumberFormat('en-IN', {
+  style: 'currency',
+  currency: 'INR',
+  maximumFractionDigits: 2,
+}).format(Number(amount));
+const formattedDate = (date) => new Intl.DateTimeFormat('en-IN', {
+  day: 'numeric',
+  month: 'short',
+  year: 'numeric',
+}).format(new Date(`${date}T00:00:00`));
+
+function mapAssignment(row, profileNames) {
+  const accentBySubject = {
+    Business: 'peach',
+    'Computer science': 'mint',
+    Economics: 'lavender',
+    Literature: 'blue',
+    Marketing: 'lavender',
+    'Environmental science': 'mint',
+    Other: 'peach',
+  };
+  const filePath = row.attachment_url || '';
+  const rawFileName = filePath.split('/').pop().replace(/^[0-9a-f-]+-/i, '');
+  let attachmentName = rawFileName;
+  try {
+    attachmentName = decodeURIComponent(rawFileName);
+  } catch (error) {
+    console.warn('Assignment file name contains invalid URL encoding.', error);
+  }
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    title: row.title,
+    subject: row.subject,
+    level: row.academic_level,
+    description: row.description,
+    budget: Number(row.price),
+    due: formattedDate(row.submission_date),
+    submission_date: row.submission_date,
+    attachmentPath: filePath,
+    attachmentName: filePath ? attachmentName : '',
+    accepted_by: row.accepted_by,
+    status: row.status,
+    postedBy: profileNames.get(row.user_id) || 'ASSIGNLY member',
+    postedAt: new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }).format(new Date(row.created_at)),
+    tag: row.subject,
+    accent: accentBySubject[row.subject] || 'blue',
+    created: Date.parse(row.created_at),
+  };
+}
+
+async function loadAssignments() {
+  if (!supabase) {
+    assignments = [];
+    submissions = [];
+    assignmentsLoading = false;
+    if (!assignmentsLoadError) {
+      assignmentsLoadError = 'Supabase is unavailable. Add the Project URL and anon/publishable key to supabase-config.js.';
+    }
+    render();
+    return;
+  }
+  assignmentsLoadError = '';
+  assignmentsLoading = true;
+  const { data, error } = await supabase
+    .from('assignments')
+    .select('id, user_id, title, subject, academic_level, description, price, submission_date, attachment_url, accepted_by, status, created_at')
+    .order('created_at', { ascending: false });
+  if (error) {
+    assignmentsLoading = false;
+    assignmentsLoadError = error.message || 'Assignments could not be loaded.';
+    console.error('Unable to load assignments.', error);
+    showToast(error.message || 'Assignments could not be loaded.');
+    render();
+    return;
+  }
+
+  const userIds = [...new Set((data || []).map((assignment) => assignment.user_id))];
+  const profileNames = new Map();
+  if (userIds.length) {
+    const { data: profiles, error: profileError } = await supabase
+      .from('public_profiles')
+      .select('id, full_name')
+      .in('id', userIds);
+    if (profileError) {
+      assignmentsLoading = false;
+      assignmentsLoadError = profileError.message || 'Assignment poster details could not be loaded.';
+      console.error('Unable to load assignment poster profiles.', profileError);
+      showToast(profileError.message || 'Assignment poster details could not be loaded.');
+      render();
+      return;
+    }
+    profiles.forEach((profile) => profileNames.set(profile.id, profile.full_name));
+  }
+
+  let submissionRows = [];
+  if (user && data?.length) {
+    const { data: participantSubmissions, error: submissionError } = await supabase
+      .from('assignment_submissions')
+      .select('id, assignment_id, submitted_by, file_url, status, created_at')
+      .in('assignment_id', data.map((assignment) => assignment.id))
+      .order('created_at', { ascending: false });
+    if (submissionError) {
+      assignmentsLoading = false;
+      assignmentsLoadError = submissionError.message || 'Submission details could not be loaded.';
+      console.error('Unable to load assignment submissions.', submissionError);
+      showToast(submissionError.message || 'Submission details could not be loaded.');
+      render();
+      return;
+    }
+    submissionRows = participantSubmissions || [];
+  }
+  submissions = submissionRows.map((submission) => {
+    const rawFileName = submission.file_url.split('/').pop().replace(/^[0-9a-f-]+-/i, '');
+    let fileName = rawFileName;
+    try {
+      fileName = decodeURIComponent(rawFileName);
+    } catch (error) {
+      console.warn('Submission file name contains invalid URL encoding.', error);
+    }
+    return { ...submission, fileName };
+  });
+  const latestSubmissionByAssignment = new Map();
+  submissions.forEach((submission) => {
+    if (!latestSubmissionByAssignment.has(submission.assignment_id)) {
+      latestSubmissionByAssignment.set(submission.assignment_id, submission);
+    }
+  });
+  assignments = (data || []).map((assignment) => ({
+    ...mapAssignment(assignment, profileNames),
+    latestSubmission: latestSubmissionByAssignment.get(assignment.id) || null,
+  }));
+  assignmentsLoading = false;
+  render();
+}
+
 const route = () => {
   const path = location.hash.replace(/^#\/?/, '').split(/[?#]/)[0];
   return path || 'home';
@@ -87,9 +224,9 @@ function navbar(current) {
       <nav class="main-nav ${mobileNavOpen ? 'is-open' : ''}" aria-label="Main navigation">
         ${links.map(([label, path]) => `<a class="${(path === current || path.startsWith(`${current}?`)) ? 'active' : ''}" href="#/${path}">${label}</a>`).join('')}
       </nav>
-      <div class="header-actions">
-        <a class="text-link" href="#/login">Log in</a>
-        <a class="button button-dark button-small" href="#/signup">Get started <span>${icon('arrowUpRight', 15)}</span></a>
+      <div class="header-actions">${user
+        ? `<a class="text-link" href="#/dashboard">My dashboard</a><button class="button button-dark button-small" data-action="logout">Log out</button>`
+        : `<a class="text-link" href="#/login">Log in</a><a class="button button-dark button-small" href="#/signup">Get started <span>${icon('arrowUpRight', 15)}</span></a>`}
       </div>
     </header>`;
 }
@@ -104,19 +241,31 @@ function avatar(name, className = '') {
 
 function assignmentCard(item, compact = false) {
   const saved = savedIds.includes(item.id);
+  const canDownload = user?.id === item.user_id || user?.id === item.accepted_by;
+  const action = item.status === 'available'
+    ? user?.id === item.user_id
+      ? `<button class="button button-outline button-apply" type="button" disabled>Your posting</button>`
+      : user
+        ? `<button class="button button-dark button-apply" data-action="accept" data-id="${escapeHtml(item.id)}">Accept assignment ${icon('arrowUpRight', 15)}</button>`
+        : `<a class="button button-outline button-apply" href="#/login">Log in to accept</a>`
+    : `<span class="post-status">${escapeHtml(item.status.replaceAll('_', ' ').toUpperCase())}</span>`;
   return `<article class="assignment-card ${compact ? 'compact-card' : ''}">
-    <div class="card-topline"><span class="assignment-kind ${item.accent}">${item.tag}</span>
-      <button class="icon-button favorite-button ${saved ? 'is-saved' : ''}" data-action="save" data-id="${item.id}" aria-label="${saved ? 'Remove saved assignment' : 'Save assignment'}">${icon('heart', 18)}</button></div>
-    <div class="subject-label">${item.subject} <span>·</span> ${item.level}</div>
+    <div class="card-topline"><span class="assignment-kind ${item.accent}">${escapeHtml(item.tag)}</span>
+      <button class="icon-button favorite-button ${saved ? 'is-saved' : ''}" data-action="save" data-id="${escapeHtml(item.id)}" aria-label="${saved ? 'Remove saved assignment' : 'Save assignment'}">${icon('heart', 18)}</button></div>
+    <div class="subject-label">${escapeHtml(item.subject)} <span>·</span> ${escapeHtml(item.level)}</div>
     <h3>${escapeHtml(item.title)}</h3>
     <p class="assignment-description">${escapeHtml(item.description)}</p>
-    <div class="card-meta"><span>${icon('clock', 15)} ${item.due}</span><span>${avatar(item.postedBy)} ${item.postedBy}</span></div>
-    <div class="card-bottom"><div><small>Student budget</small><strong>$${Number(item.budget).toLocaleString()}</strong></div><button class="button button-outline button-apply" data-action="apply" data-id="${item.id}">View brief ${icon('arrowUpRight', 15)}</button></div>
+    <div class="card-meta"><span>${icon('clock', 15)} ${escapeHtml(item.due)}</span><span>Posted ${escapeHtml(item.postedAt)}</span><span>${avatar(item.postedBy)} ${escapeHtml(item.postedBy)}</span></div>
+    ${item.attachmentPath ? `<div class="card-file">${icon('file', 15)}<span title="${escapeHtml(item.attachmentName)}">${escapeHtml(item.attachmentName)}</span>${canDownload ? `<button class="text-link" data-action="download-assignment" data-id="${escapeHtml(item.id)}">Download PDF</button>` : ''}</div>` : ''}
+    <div class="card-bottom"><div><small>Student budget</small><strong>${currencyInr(item.budget)}</strong></div>${action}</div>
   </article>`;
 }
 
 function homePage() {
-  const featured = assignments.slice(0, 3);
+  const featured = assignments.filter((item) => item.status === 'available' && item.submission_date >= localToday()).slice(0, 3);
+  const previewJobs = featured.length
+    ? featured.map((item) => `<div class="preview-job"><span class="mini-art mini-${item.accent}">${icon('file', 21)}</span><span class="preview-job-title"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.subject)}</small></span><strong class="preview-price">${currencyInr(item.budget)}</strong></div>`).join('')
+    : `<div class="preview-empty">${assignmentsLoadError ? 'Connect Supabase to see live opportunities.' : 'New assignments will appear here.'}</div>`;
   return `${navbar('home')}
     <main>
       <section class="hero content-wrap">
@@ -132,9 +281,7 @@ function homePage() {
           <div class="floating-note note-top"><span class="note-icon">${icon('spark', 18)}</span><span><strong>Made for momentum</strong><small>Good work, good people.</small></span></div>
           <div class="preview-card">
             <div class="preview-heading"><span>FRESH OPPORTUNITIES</span><span class="live-pulse"></span></div>
-            <div class="preview-job"><span class="mini-art mini-lavender">${icon('file', 21)}</span><span class="preview-job-title"><strong>Research paper</strong><small>Behavioral Economics</small></span><strong class="preview-price">$120</strong></div>
-            <div class="preview-job"><span class="mini-art mini-peach">${icon('spark', 21)}</span><span class="preview-job-title"><strong>Case study</strong><small>Sustainable Business</small></span><strong class="preview-price">$180</strong></div>
-            <div class="preview-job"><span class="mini-art mini-mint">${icon('arrowUpRight', 21)}</span><span class="preview-job-title"><strong>Technical report</strong><small>Computer Science</small></span><strong class="preview-price">$220</strong></div>
+            ${previewJobs}
             <a href="#/marketplace" class="preview-link">See all opportunities ${icon('arrow', 15)}</a>
           </div>
           <div class="floating-note note-bottom"><span class="note-avatar">JK</span><span><strong>A great match!</strong><small>2 min ago · just now</small></span><span class="note-check">${icon('check', 15)}</span></div>
@@ -151,63 +298,589 @@ function homePage() {
         </div>
       </div></section>
       <section class="cta-band content-wrap" id="about"><div class="cta-decoration">${icon('spark', 30)}</div><div><span class="eyebrow">READY WHEN YOU ARE</span><h2>Good work feels better<br/>when you’re <span>not doing it alone.</span></h2></div><a class="button button-light button-large" href="#/signup">Let’s make it happen ${icon('arrowUpRight', 18)}</a></section>
-      <section class="latest-section content-wrap"><div class="section-heading"><div><div class="eyebrow">A FEW GOOD PLACES TO START</div><h2>Fresh on the <span class="heading-accent">board.</span></h2></div><a class="arrow-link" href="#/marketplace">View all assignments ${icon('arrowUpRight', 17)}</a></div><div class="assignment-grid">${featured.map((item) => assignmentCard(item, true)).join('')}</div></section>
+      <section class="latest-section content-wrap"><div class="section-heading"><div><div class="eyebrow">A FEW GOOD PLACES TO START</div><h2>Fresh on the <span class="heading-accent">board.</span></h2></div><a class="arrow-link" href="#/marketplace">View all assignments ${icon('arrowUpRight', 17)}</a></div>${featured.length ? `<div class="assignment-grid">${featured.map((item) => assignmentCard(item, true)).join('')}</div>` : `<div class="dashboard-empty"><span>${icon('file', 20)}</span><div><strong>${assignmentsLoadError ? 'Live assignments are unavailable.' : 'No assignments posted yet.'}</strong><p>${assignmentsLoadError ? escapeHtml(assignmentsLoadError) : 'Check back soon for new opportunities.'}</p></div><a href="#/marketplace">Explore the marketplace ${icon('arrow', 14)}</a></div>`}</section>
     </main>${footer()}`;
 }
 
 function marketplacePage() {
-  let visible = assignments.filter((item) => item.title.toLowerCase().includes(searchQuery.toLowerCase()) || item.subject.toLowerCase().includes(searchQuery.toLowerCase()) || item.description.toLowerCase().includes(searchQuery.toLowerCase()));
+  let visible = assignments.filter((item) => item.status === 'available' && item.submission_date >= localToday());
+  visible = visible.filter((item) => item.title.toLowerCase().includes(searchQuery.toLowerCase()) || item.subject.toLowerCase().includes(searchQuery.toLowerCase()) || item.description.toLowerCase().includes(searchQuery.toLowerCase()));
   if (selectedSubject !== 'All') visible = visible.filter((item) => item.subject === selectedSubject);
   if (marketplaceTab === 'Saved') visible = visible.filter((item) => savedIds.includes(item.id));
-  if (marketplaceTab === 'My assignments') visible = visible.filter((item) => item.postedBy === user.name);
+  if (marketplaceTab === 'My assignments') visible = visible.filter((item) => item.user_id === user?.id);
+  if (maxPriceFilter && Number.isFinite(Number(maxPriceFilter))) {
+    visible = visible.filter((item) => item.budget <= Number(maxPriceFilter));
+  }
+  if (deadlineFilter) visible = visible.filter((item) => item.submission_date <= deadlineFilter);
+  visible.sort((first, second) => assignmentSort === 'budget'
+    ? second.budget - first.budget
+    : second.created - first.created);
   return `${navbar('marketplace')}<main class="content-wrap page-main">
     <section class="page-heading marketplace-heading"><div><div class="eyebrow">THE ASSIGNLY MARKETPLACE</div><h1>Find your next <span class="heading-accent">good thing.</span></h1><p>Great work starts with a good match. Take a look around.</p></div><a href="#/upload" class="button button-dark">${icon('plus', 17)} Post an assignment</a></section>
     <section class="marketplace-toolbar"><label class="search-field">${icon('search', 19)}<input type="search" id="assignment-search" placeholder="Try a subject, skill, or keyword..." value="${escapeHtml(searchQuery)}" aria-label="Search assignments"/><kbd>⌘ K</kbd></label><button class="button button-soft filter-toggle" data-action="toggle-filters">${icon('filter', 17)} Filters</button></section>
-    <div class="marketplace-tabs" role="tablist">${['All assignments', 'Saved', 'My assignments'].map((tab) => `<button role="tab" aria-selected="${marketplaceTab === tab}" class="market-tab ${marketplaceTab === tab ? 'selected' : ''}" data-action="market-tab" data-tab="${tab}">${tab}${tab === 'Saved' && savedIds.length ? `<span class="tab-count">${savedIds.length}</span>` : ''}</button>`).join('')}<span class="results-count">${visible.length} opportunities</span></div>
-    <div class="marketplace-layout"><aside class="filter-sidebar"><div class="filter-title">Explore by subject <button class="clear-filters" data-action="clear-filters">Clear</button></div><div class="subject-filters">${subjects.map((subject) => `<button class="subject-filter ${selectedSubject === subject ? 'chosen' : ''}" data-action="subject" data-subject="${subject}"><span>${subject}</span>${subject === 'All' ? `<span class="subject-count">${assignments.length}</span>` : ''}</button>`).join('')}</div><div class="sidebar-note"><span class="sidebar-note-icon">${icon('spark', 19)}</span><strong>Have a good one?</strong><p>Share your assignment with a community ready to help.</p><a href="#/upload">Post an assignment ${icon('arrow', 14)}</a></div></aside>
-      <section class="results-area"><div class="results-toolbar"><span>Showing <strong>${visible.length}</strong> thoughtful opportunities</span><label>Sort by <select id="sort-assignments" aria-label="Sort assignments"><option value="recent">Most recent</option><option value="budget">Highest budget</option></select></label></div>
-      <div class="assignment-grid marketplace-grid">${visible.length ? visible.map((item) => assignmentCard(item)).join('') : `<div class="empty-state"><span class="empty-icon">${icon(marketplaceTab === 'Saved' ? 'heart' : 'search', 25)}</span><h3>${marketplaceTab === 'Saved' ? 'Nothing saved just yet.' : 'No matches this time.'}</h3><p>${marketplaceTab === 'Saved' ? 'Tap the heart on an assignment to keep it close.' : 'Try a different search or clear your filters to see more.'}</p><button class="button button-outline" data-action="clear-filters">Show all assignments</button></div>`}</div></section></div></main>${footer()}`;
+    <div class="marketplace-tabs" role="tablist">${['All assignments', 'Saved', 'My assignments'].map((tab) => `<button role="tab" aria-selected="${marketplaceTab === tab}" class="market-tab ${marketplaceTab === tab ? 'selected' : ''}" data-action="market-tab" data-tab="${tab}">${tab}${tab === 'Saved' && savedIds.length ? `<span class="tab-count">${savedIds.length}</span>` : ''}</button>`).join('')}<span class="results-count">${assignmentsLoading ? 'Loading…' : `${visible.length} opportunities`}</span></div>
+    <div class="marketplace-layout"><aside class="filter-sidebar"><div class="filter-title">Explore by subject <button class="clear-filters" data-action="clear-filters">Clear</button></div><div class="subject-filters">${subjects.map((subject) => `<button class="subject-filter ${selectedSubject === subject ? 'chosen' : ''}" data-action="subject" data-subject="${escapeHtml(subject)}"><span>${escapeHtml(subject)}</span>${subject === 'All' ? `<span class="subject-count">${assignments.filter((item) => item.status === 'available' && item.submission_date >= localToday()).length}</span>` : ''}</button>`).join('')}</div><div class="market-filters"><label>Maximum price (INR)<input id="filter-price" type="number" min="0" placeholder="Any price" value="${escapeHtml(maxPriceFilter)}"/></label><label>Deadline on or before<input id="filter-deadline" type="date" value="${escapeHtml(deadlineFilter)}"/></label></div><div class="sidebar-note"><span class="sidebar-note-icon">${icon('spark', 19)}</span><strong>Have a good one?</strong><p>Share your assignment with a community ready to help.</p><a href="#/upload">Post an assignment ${icon('arrow', 14)}</a></div></aside>
+      <section class="results-area"><div class="results-toolbar"><span>Showing <strong>${assignmentsLoading ? '…' : visible.length}</strong> thoughtful opportunities</span><label>Sort by <select id="sort-assignments" aria-label="Sort assignments"><option value="recent" ${assignmentSort === 'recent' ? 'selected' : ''}>Most recent</option><option value="budget" ${assignmentSort === 'budget' ? 'selected' : ''}>Highest budget</option></select></label></div>
+      <div class="assignment-grid marketplace-grid">${assignmentsLoading ? `<div class="empty-state" role="status"><p>Loading assignments…</p></div>` : assignmentsLoadError ? `<div class="empty-state" role="alert"><h3>Assignments could not be loaded.</h3><p>${escapeHtml(assignmentsLoadError)}</p><button class="button button-outline" data-action="reload-assignments">Try again</button></div>` : visible.length ? visible.map((item) => assignmentCard(item)).join('') : `<div class="empty-state"><span class="empty-icon">${icon(marketplaceTab === 'Saved' ? 'heart' : 'search', 25)}</span><h3>${marketplaceTab === 'Saved' ? 'Nothing saved just yet.' : 'No matches this time.'}</h3><p>${marketplaceTab === 'Saved' ? 'Tap the heart on an assignment to keep it close.' : 'Try a different search or clear your filters to see more.'}</p><button class="button button-outline" data-action="clear-filters">Show all assignments</button></div>`}</div></section></div></main>${footer()}`;
 }
 
 function authPage(mode) {
   const signup = mode === 'signup';
-  return `<main class="auth-layout"><section class="auth-panel"><a class="brand auth-brand" href="#/home"><span class="brand-mark">a<span>.</span></span><span class="brand-name">ASSIGNLY</span></a><div class="auth-content"><div class="eyebrow">${signup ? 'A GOOD PLACE TO BEGIN' : 'GOOD TO HAVE YOU BACK'}</div><h1>${signup ? 'Make room for<br/><span class="heading-accent">what’s next.</span>' : 'Welcome<br/><span class="heading-accent">back.</span>'}</h1><p>${signup ? 'Find your people, find your focus, and make something good happen.' : 'Your next big idea is right where you left it.'}</p>
-    <form id="auth-form" class="auth-form">${signup ? `<label>Your name<input name="name" type="text" placeholder="e.g. Alex Morgan" autocomplete="name" required/></label>` : ''}<label>Email address<input name="email" type="email" placeholder="you@college.edu" autocomplete="email" required/></label><label>Password<input name="password" type="password" placeholder="At least 8 characters" autocomplete="${signup ? 'new-password' : 'current-password'}" minlength="8" required/></label>${signup ? `<label class="checkbox-label"><input type="checkbox" required/><span>I'm happy to receive helpful updates from ASSIGNLY.</span></label>` : `<div class="form-utility"><label class="checkbox-label"><input type="checkbox"/><span>Remember me</span></label><a href="#/login" data-action="forgot-password">Forgot password?</a></div>`}<button class="button button-dark button-large auth-submit" type="submit">${signup ? 'Create your account' : 'Log in'} ${icon('arrowUpRight', 17)}</button><div class="auth-divider"><span></span> OR CONTINUE WITH <span></span></div><button type="button" class="social-button" data-action="social-login"><span class="google-g">G</span> Continue with Google</button></form>
-    <p class="auth-switch">${signup ? 'Already part of the crew?' : 'New around here?'} <a href="#/${signup ? 'login' : 'signup'}">${signup ? 'Log in' : 'Create an account'}</a></p><p class="auth-terms">By continuing, you agree to our <a href="#/home">Terms</a> and <a href="#/home">Privacy Policy</a>.</p></div><a class="auth-back" href="#/home">← Back to ASSIGNLY</a></section>
+  const forgot = mode === 'forgot-password';
+  const reset = mode === 'reset-password';
+  const heading = signup
+    ? 'Make room for<br/><span class="heading-accent">what’s next.</span>'
+    : forgot
+      ? 'Let’s get you<br/><span class="heading-accent">back in.</span>'
+      : reset
+        ? 'Choose a new<br/><span class="heading-accent">password.</span>'
+        : 'Welcome<br/><span class="heading-accent">back.</span>';
+  const eyebrow = signup ? 'A GOOD PLACE TO BEGIN' : forgot || reset ? 'ACCOUNT RECOVERY' : 'GOOD TO HAVE YOU BACK';
+  const intro = signup
+    ? 'Find your people, find your focus, and make something good happen.'
+    : forgot
+      ? 'We’ll email you a secure link to reset your password.'
+      : reset
+        ? 'Choose a new password for your ASSIGNLY account.'
+        : 'Your next big idea is right where you left it.';
+  const emailField = `<label>Email address<input name="email" type="email" placeholder="you@college.edu" autocomplete="email" required/></label>`;
+  const passwordField = (name, label) => `<label>${label}<input name="${name}" type="password" placeholder="At least 8 characters" autocomplete="${signup ? 'new-password' : 'current-password'}" minlength="8" required/></label>`;
+  let fields = '';
+  if (signup) {
+    fields = `<label>Your name<input name="name" type="text" placeholder="e.g. Alex Morgan" autocomplete="name" maxlength="120" required/></label>${emailField}${passwordField('password', 'Password')}${passwordField('confirmPassword', 'Confirm password')}<label class="checkbox-label"><input name="terms" type="checkbox" required/><span>I agree to the <a href="#/home">Terms</a> and <a href="#/home">Privacy Policy</a>.</span></label>`;
+  } else if (forgot) {
+    fields = emailField;
+  } else if (reset) {
+    fields = `${passwordField('password', 'New password')}${passwordField('confirmPassword', 'Confirm new password')}`;
+  } else {
+    fields = `${emailField}${passwordField('password', 'Password')}<div class="form-utility"><label class="checkbox-label"><input name="remember" type="checkbox" checked/><span>Remember me</span></label><a href="#/forgot-password">Forgot password?</a></div>`;
+  }
+  const buttonText = signup ? 'Create your account' : forgot ? 'Send reset link' : reset ? 'Update password' : 'Log in';
+  return `<main class="auth-layout"><section class="auth-panel"><a class="brand auth-brand" href="#/home"><span class="brand-mark">a<span>.</span></span><span class="brand-name">ASSIGNLY</span></a><div class="auth-content"><div class="eyebrow">${eyebrow}</div><h1>${heading}</h1><p>${intro}</p>
+    <form id="auth-form" class="auth-form" data-mode="${mode}">${fields}<button class="button button-dark button-large auth-submit" type="submit">${buttonText} ${icon('arrowUpRight', 17)}</button>${!signup && !forgot && !reset ? `<div class="auth-divider"><span></span> OR CONTINUE WITH <span></span></div><button type="button" class="social-button" data-action="social-login"><span class="google-g">G</span> Continue with Google</button>` : ''}</form>
+    <p class="auth-switch">${forgot || reset ? 'Remembered your password?' : signup ? 'Already part of the crew?' : 'New around here?'} <a href="#/${signup || forgot || reset ? 'login' : 'signup'}">${signup || forgot || reset ? 'Log in' : 'Create an account'}</a></p>${!forgot && !reset ? `<p class="auth-terms">By continuing, you agree to our <a href="#/home">Terms</a> and <a href="#/home">Privacy Policy</a>.</p>` : ''}</div><a class="auth-back" href="#/home">← Back to ASSIGNLY</a></section>
     <aside class="auth-visual"><div class="auth-orb"></div><div class="auth-visual-copy"><span class="eyebrow">GOOD WORK, GOOD PEOPLE</span><h2>Make space<br/>for a little <i>more.</i></h2><p>Not everything has to be figured out alone.</p><div class="auth-quote"><div class="quote-stars">★★★★★</div><p>“I found the right help and a community that genuinely wants me to do well.”</p><div class="quote-person">${avatar('Maya R.')}<span><strong>Maya R.</strong><small>ASSIGNLY member</small></span></div></div></div><div class="auth-decoration">a<span>.</span></div><div class="auth-visual-footer">A LITTLE HELP GOES A LONG WAY.</div></aside></main>`;
 }
 
 function uploadPage() {
   return `${navbar('')}<main class="content-wrap page-main narrow-main"><a class="back-link" href="#/marketplace">← Back to marketplace</a><section class="page-heading upload-heading"><div><div class="eyebrow">SHARE WHAT YOU’RE WORKING ON</div><h1>Post an <span class="heading-accent">assignment.</span></h1><p>Tell the community a little about what you need. A good match is just around the corner.</p></div></section>
     <form id="upload-form" class="upload-form"><div class="form-section-title"><span>01</span><div><h2>The essentials</h2><p>Start with the details that make a great first impression.</p></div></div>
-      <label>Assignment title<input name="title" type="text" placeholder="e.g. Consumer behavior case study" required maxlength="100"/></label>
-      <div class="form-row"><label>Subject<select name="subject" required><option value="">Choose a subject</option>${subjects.slice(1).map((subject) => `<option>${subject}</option>`).join('')}<option>Other</option></select></label><label>Academic level<select name="level" required><option value="">Choose a level</option><option>High school</option><option>Undergraduate</option><option>Graduate</option><option>Professional</option></select></label></div>
+      <label>Assignment title<input name="title" type="text" placeholder="e.g. Consumer behavior case study" required maxlength="120"/></label>
+      <div class="form-row"><label>Subject<select name="subject" required><option value="">Choose a subject</option>${subjects.slice(1).map((subject) => `<option value="${escapeHtml(subject)}">${escapeHtml(subject)}</option>`).join('')}</select></label><label>Academic level<select name="level" required><option value="">Choose a level</option><option>High school</option><option>Undergraduate</option><option>Graduate</option><option>Professional</option></select></label></div>
       <label>What do you need help with?<textarea name="description" placeholder="Share the goals, key requirements, or anything else that will help the right person understand your assignment." rows="5" required maxlength="600"></textarea><span class="field-hint">A few thoughtful details help you find a better match.</span></label>
       <div class="form-section-title form-section-spaced"><span>02</span><div><h2>Set the details</h2><p>Set a fair budget and let everyone know when it’s due.</p></div></div>
-      <div class="form-row"><label>Student budget <span class="input-with-prefix"><span>$</span><input name="budget" type="number" min="1" max="10000" placeholder="e.g. 150" required/></span></label><label>When do you need it?<select name="due" required><option value="">Select a timeline</option><option>Tomorrow</option><option>2 days left</option><option>3 days left</option><option>4 days left</option><option>5 days left</option><option>1 week left</option><option>2 weeks left</option></select></label></div>
-      <label>Assignment brief <span class="optional-label">Optional</span><span class="upload-dropzone"><input type="file" name="brief" accept=".pdf,.doc,.docx,.txt" data-action="file-upload" aria-label="Upload assignment brief"/><span class="upload-icon">${icon('upload', 21)}</span><strong>Drop a file here, or <u>browse</u></strong><small>PDF, DOC, or TXT · Up to 10 MB</small></span></label>
+      <div class="form-row"><label>Fixed price (INR) <span class="input-with-prefix"><span>₹</span><input name="price" type="number" min="1" max="1000000" step="0.01" placeholder="e.g. 1500" required/></span></label><label>Submission deadline<input name="submission_date" type="date" min="${localToday()}" required/></label></div>
+      <label>Assignment brief (PDF)<span class="upload-dropzone"><input type="file" name="brief" accept="application/pdf,.pdf" data-action="file-upload" aria-label="Upload assignment brief PDF" required/><span class="upload-icon">${icon('upload', 21)}</span><strong>Drop a PDF here, or <u>browse</u></strong><small>PDF only · Up to 10 MB</small></span></label>
       <div class="upload-footer"><span>${icon('check', 16)} Your assignment will be shared with the ASSIGNLY community.</span><button class="button button-dark button-large" type="submit">Post assignment ${icon('arrowUpRight', 17)}</button></div></form></main>${footer()}`;
 }
 
+function localToday() {
+  const today = new Date();
+  const offset = today.getTimezoneOffset() * 60000;
+  return new Date(today.getTime() - offset).toISOString().slice(0, 10);
+}
+
+function dashboardAssignmentRows(items) {
+  return items.length
+    ? `<div class="own-assignment-list">${items.map((item) => `<article class="own-assignment"><span class="mini-art mini-${item.accent}">${icon('file', 20)}</span><div><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.subject)} · Due ${escapeHtml(item.due)}</small></div><span class="own-budget">${currencyInr(item.budget)}</span><span class="post-status">${escapeHtml(item.status.replaceAll('_', ' ').toUpperCase())}</span>${item.attachmentPath && (item.user_id === user.id || item.accepted_by === user.id) ? `<button class="text-link" data-action="download-assignment" data-id="${escapeHtml(item.id)}">Original PDF</button>` : ''}${submissionControls(item)}</article>`).join('')}</div>`
+    : `<div class="dashboard-empty post-empty"><span>${icon('file', 20)}</span><div><strong>Nothing here yet.</strong><p>Assignments will appear here as you use the marketplace.</p></div></div>`;
+}
+
+function submissionControls(item) {
+  const submission = item.latestSubmission;
+  const isOwner = item.user_id === user.id;
+  const isAssignee = item.accepted_by === user.id;
+
+  if (isOwner && submission?.status === 'submitted') {
+    return `<div class="submission-actions"><span class="submission-file">${escapeHtml(submission.fileName)}</span><button class="text-link" data-action="download-submission" data-id="${escapeHtml(item.id)}">Download submission</button><button class="button button-outline button-apply" data-action="review-submission" data-id="${escapeHtml(submission.id)}" data-approved="false">Request revision</button><button class="button button-dark button-apply" data-action="review-submission" data-id="${escapeHtml(submission.id)}" data-approved="true">Approve</button></div>`;
+  }
+  if (isAssignee && ['accepted', 'revision_requested'].includes(item.status)) {
+    return `<form class="submission-form" data-assignment-id="${escapeHtml(item.id)}"><label>Completed PDF<input type="file" name="submission" accept="application/pdf,.pdf" data-action="submission-file" required/></label><button class="button button-dark button-apply" type="submit">Submit PDF</button></form>`;
+  }
+  if (submission) {
+    return `<span class="submission-file">${escapeHtml(submission.fileName)} · ${escapeHtml(submission.status.replaceAll('_', ' '))}</span>`;
+  }
+  return '';
+}
+
 function dashboardPage() {
-  const myAssignments = assignments.filter((item) => item.postedBy === user.name);
+  const myAssignments = assignments.filter((item) => item.user_id === user.id);
+  const acceptedAssignments = assignments.filter((item) => item.accepted_by === user.id);
+  const availableAssignments = assignments.filter((item) => item.status === 'available' && item.submission_date >= localToday() && item.user_id !== user.id);
+  const submittedAssignments = assignments.filter((item) => item.status === 'submitted' && (item.user_id === user.id || item.accepted_by === user.id));
+  const completedAssignments = assignments.filter((item) => item.status === 'completed' && (item.user_id === user.id || item.accepted_by === user.id));
   const saved = assignments.filter((item) => savedIds.includes(item.id));
-  return `${navbar('')}<main class="content-wrap page-main dashboard-main"><section class="dashboard-welcome"><div class="welcome-copy"><div class="eyebrow">YOUR ASSIGNLY SPACE</div><h1>Hey, ${escapeHtml(user.name.split(' ')[0])}. <span class="heading-accent">You’re right on track.</span></h1><p>A little progress is still progress. Here’s where you’re at.</p></div><div class="welcome-avatar">${initials(user.name)}</div></section>
-    <section class="dashboard-stats"><article class="stat-card stat-mint"><span class="stat-icon">${icon('file', 21)}</span><span class="stat-label">Assignments posted</span><strong>${myAssignments.length.toString().padStart(2, '0')}</strong><span class="stat-foot">Your ideas in motion</span></article><article class="stat-card stat-lavender"><span class="stat-icon">${icon('heart', 21)}</span><span class="stat-label">Saved opportunities</span><strong>${saved.length.toString().padStart(2, '0')}</strong><span class="stat-foot">Good things to come back to</span></article><article class="stat-card stat-peach"><span class="stat-icon">${icon('spark', 21)}</span><span class="stat-label">Community status</span><strong class="status-active">You’re in</strong><span class="stat-foot">Your next match is out there</span></article></section>
+  return `${navbar('')}<main class="content-wrap page-main dashboard-main"><section class="dashboard-welcome"><div class="welcome-copy"><div class="eyebrow">YOUR ASSIGNLY SPACE</div><h1>Hey, ${escapeHtml(user.name.split(' ')[0])}. <span class="heading-accent">You’re right on track.</span></h1><p>A little progress is still progress. Here’s where you’re at.</p></div><div class="welcome-avatar">${escapeHtml(initials(user.name))}</div></section>
+    <section class="dashboard-stats"><article class="stat-card stat-mint"><span class="stat-icon">${icon('file', 21)}</span><span class="stat-label">Assignments posted</span><strong>${myAssignments.length.toString().padStart(2, '0')}</strong><span class="stat-foot">Your ideas in motion</span></article><article class="stat-card stat-lavender"><span class="stat-icon">${icon('users', 21)}</span><span class="stat-label">Assignments accepted</span><strong>${acceptedAssignments.length.toString().padStart(2, '0')}</strong><span class="stat-foot">Work you’ve taken on</span></article><article class="stat-card stat-peach"><span class="stat-icon">${icon('search', 21)}</span><span class="stat-label">Available assignments</span><strong>${availableAssignments.length.toString().padStart(2, '0')}</strong><span class="stat-foot">Open to accept</span></article><article class="stat-card stat-lavender"><span class="stat-icon">${icon('check', 21)}</span><span class="stat-label">Assignments completed</span><strong>${completedAssignments.length.toString().padStart(2, '0')}</strong><span class="stat-foot">Approved submissions</span></article></section>
     <section class="dashboard-columns"><div class="dashboard-section"><div class="section-heading compact-heading"><div><div class="eyebrow">ON YOUR RADAR</div><h2>Saved for later</h2></div><a class="arrow-link" href="#/marketplace">Explore more ${icon('arrowUpRight', 16)}</a></div>${saved.length ? `<div class="assignment-grid dashboard-cards">${saved.slice(0, 2).map((item) => assignmentCard(item, true)).join('')}</div>` : `<div class="dashboard-empty"><span>${icon('heart', 20)}</span><div><strong>Nothing saved just yet.</strong><p>Keep an eye out for something that feels right.</p></div><a href="#/marketplace">Explore the marketplace ${icon('arrow', 14)}</a></div>`}</div>
       <aside class="dashboard-aside"><div class="aside-card"><div class="aside-card-icon">${icon('plus', 19)}</div><h3>Have a project in mind?</h3><p>Find the right person to help you bring it to life.</p><a class="button button-dark button-small" href="#/upload">Post an assignment ${icon('arrowUpRight', 14)}</a></div><div class="aside-help"><span>${icon('spark', 17)}</span><p>A great match starts with a clear brief. <a href="#/upload">Here’s a good place to start.</a></p></div></aside></section>
-    <section class="your-posts"><div class="section-heading compact-heading"><div><div class="eyebrow">WHAT YOU’VE PUT OUT THERE</div><h2>Your assignments</h2></div><a href="#/upload" class="button button-outline button-small">${icon('plus', 15)} New assignment</a></div>${myAssignments.length ? `<div class="own-assignment-list">${myAssignments.map((item) => `<article class="own-assignment"><span class="mini-art mini-${item.accent}">${icon('file', 20)}</span><div><strong>${escapeHtml(item.title)}</strong><small>${item.subject} · ${item.due}</small></div><span class="own-budget">$${Number(item.budget).toLocaleString()}</span><span class="post-status"><i></i> OPEN</span></article>`).join('')}</div>` : `<div class="dashboard-empty post-empty"><span>${icon('file', 20)}</span><div><strong>Your first assignment is waiting.</strong><p>Share what you’re working on and let the community help.</p></div><a href="#/upload">Post an assignment ${icon('arrow', 14)}</a></div>`}</section></main>${footer()}`;
+    <section class="your-posts"><div class="section-heading compact-heading"><div><div class="eyebrow">WHAT YOU’VE PUT OUT THERE</div><h2>My uploaded assignments</h2></div><a href="#/upload" class="button button-outline button-small">${icon('plus', 15)} New assignment</a></div>${dashboardAssignmentRows(myAssignments)}</section>
+    <section class="your-posts"><div class="section-heading compact-heading"><div><div class="eyebrow">WORK YOU’VE TAKEN ON</div><h2>My accepted assignments</h2></div><a href="#/marketplace" class="arrow-link">Browse available work ${icon('arrowUpRight', 16)}</a></div>${dashboardAssignmentRows(acceptedAssignments)}</section>
+    <section class="your-posts"><div class="section-heading compact-heading"><div><div class="eyebrow">OPEN OPPORTUNITIES</div><h2>Available assignments (${availableAssignments.length})</h2></div><a href="#/marketplace" class="arrow-link">Explore marketplace ${icon('arrowUpRight', 16)}</a></div>${dashboardAssignmentRows(availableAssignments.slice(0, 5))}</section>
+    <section class="your-posts"><div class="section-heading compact-heading"><div><div class="eyebrow">SUBMISSION STATUS</div><h2>Submitted assignments (${submittedAssignments.length})</h2></div></div>${dashboardAssignmentRows(submittedAssignments)}</section>
+    <section class="your-posts"><div class="section-heading compact-heading"><div><div class="eyebrow">FINISHED WORK</div><h2>Completed assignments (${completedAssignments.length})</h2></div></div>${dashboardAssignmentRows(completedAssignments)}</section></main>${footer()}`;
 }
 
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
 }
 
+async function loadProfile(authUser) {
+  const { data, error } = await supabase
+    .from('profiles')
+    .select('id, full_name, email, avatar_url, college')
+    .eq('id', authUser.id)
+    .single();
+  if (error) throw error;
+  user = {
+    id: data.id,
+    name: data.full_name,
+    email: data.email,
+    avatarUrl: data.avatar_url,
+    college: data.college,
+  };
+}
+
+function requireSupabase() {
+  if (supabase) return true;
+  showToast('Supabase is not configured. Add the Project URL and anon/publishable key to supabase-config.js, then reload.');
+  return false;
+}
+
+async function validatePdf(file) {
+  if (file.type !== 'application/pdf' || !file.name.toLowerCase().endsWith('.pdf')) return false;
+  return (await file.slice(0, 5).text()) === '%PDF-';
+}
+
+async function removeAssignmentDraft(assignmentId, storagePath) {
+  if (storagePath) {
+    const { error: storageError } = await supabase.storage
+      .from('assignment-files')
+      .remove([storagePath]);
+    if (storageError) console.error('Unable to remove the failed assignment upload.', storageError);
+  }
+  const { error } = await supabase.from('assignments').delete().eq('id', assignmentId);
+  if (error) console.error('Unable to remove the failed assignment draft.', error);
+}
+
+async function handleUploadSubmit(form) {
+  if (!requireSupabase()) return;
+  if (!user) {
+    showToast('Log in before posting an assignment.');
+    navigate('login');
+    return;
+  }
+
+  const values = new FormData(form);
+  const title = String(values.get('title') || '').trim();
+  const subject = String(values.get('subject') || '');
+  const level = String(values.get('level') || '');
+  const description = String(values.get('description') || '').trim();
+  const price = Number(values.get('price'));
+  const submissionDate = String(values.get('submission_date') || '');
+  const file = values.get('brief');
+
+  if (!title || !subject || !level || !description || !Number.isFinite(price) || price <= 0 || !submissionDate) {
+    showToast('Please complete each field with a valid price and deadline.');
+    return;
+  }
+  if (!(file instanceof File) || !file.name) {
+    showToast('Choose the assignment PDF before posting.');
+    return;
+  }
+  if (!(await validatePdf(file))) {
+    showToast('Choose a valid PDF file.');
+    return;
+  }
+  if (file.size > 10 * 1024 * 1024) {
+    showToast('The PDF must be 10 MB or smaller.');
+    return;
+  }
+  if (submissionDate < localToday()) {
+    showToast('Choose a deadline that is today or later.');
+    return;
+  }
+
+  const submitButton = form.querySelector('button[type="submit"]');
+  submitButton.disabled = true;
+  let assignmentId;
+  let storagePath;
+  try {
+    const { data: assignment, error: insertError } = await supabase
+      .from('assignments')
+      .insert({
+        user_id: user.id,
+        title,
+        subject,
+        academic_level: level,
+        description,
+        price,
+        submission_date: submissionDate,
+        status: 'available',
+      })
+      .select('id')
+      .single();
+    if (insertError) throw insertError;
+    assignmentId = assignment.id;
+
+    const safeFileName = file.name.normalize('NFKC')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .replace(/^\.+/, '')
+      .slice(-100) || 'assignment.pdf';
+    storagePath = `${user.id}/${assignmentId}/${crypto.randomUUID()}-${safeFileName}`;
+    const { error: uploadError } = await supabase.storage
+      .from('assignment-files')
+      .upload(storagePath, file, { contentType: 'application/pdf', upsert: false });
+    if (uploadError) throw uploadError;
+
+    const { error: updateError } = await supabase
+      .from('assignments')
+      .update({ attachment_url: storagePath })
+      .eq('id', assignmentId);
+    if (updateError) throw updateError;
+
+    await loadAssignments();
+    showToast('Your assignment is live in the marketplace.');
+    navigate('marketplace');
+  } catch (error) {
+    console.error('Unable to post assignment.', error);
+    if (assignmentId) await removeAssignmentDraft(assignmentId, storagePath);
+    showToast(error.message || 'The assignment could not be posted. Please try again.');
+  } finally {
+    submitButton.disabled = false;
+  }
+}
+
+async function acceptAssignment(assignmentId, button) {
+  if (!user) {
+    showToast('Log in to accept an assignment.');
+    navigate('login');
+    return;
+  }
+  if (!requireSupabase()) return;
+  button.disabled = true;
+  try {
+    const { error } = await supabase.rpc('accept_assignment', {
+      p_assignment_id: assignmentId,
+    });
+    if (error) throw error;
+    await loadAssignments();
+    showToast('Assignment accepted. It is now in your dashboard.');
+    navigate('dashboard');
+  } catch (error) {
+    console.error('Unable to accept assignment.', error);
+    showToast(error.message || 'This assignment could not be accepted.');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function downloadAssignment(assignmentId) {
+  if (!requireSupabase()) return;
+  const assignment = assignments.find((item) => item.id === assignmentId);
+  if (!assignment?.attachmentPath) {
+    showToast('The assignment PDF is not available.');
+    return;
+  }
+  if (!user || (user.id !== assignment.user_id && user.id !== assignment.accepted_by)) {
+    showToast('Only the assignment owner and assigned student can download this PDF.');
+    return;
+  }
+  const { data, error } = await supabase.storage
+    .from('assignment-files')
+    .createSignedUrl(assignment.attachmentPath, 60, { download: assignment.attachmentName });
+  if (error) {
+    console.error('Unable to create an assignment download link.', error);
+    showToast(error.message || 'The assignment PDF could not be opened.');
+    return;
+  }
+  const link = document.createElement('a');
+  link.href = data.signedUrl;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.click();
+}
+
+async function submitAssignmentFile(form) {
+  if (!requireSupabase()) return;
+  const assignmentId = form.dataset.assignmentId;
+  const file = new FormData(form).get('submission');
+  if (!(file instanceof File) || !file.name) {
+    showToast('Choose a completed assignment PDF to submit.');
+    return;
+  }
+  if (!(await validatePdf(file))) {
+    showToast('Choose a valid PDF file.');
+    return;
+  }
+  if (file.size > 10 * 1024 * 1024) {
+    showToast('The PDF must be 10 MB or smaller.');
+    return;
+  }
+
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  let storagePath;
+  try {
+    const assignment = assignments.find((item) => item.id === assignmentId);
+    if (!assignment || assignment.accepted_by !== user?.id || !['accepted', 'revision_requested'].includes(assignment.status)) {
+      throw new Error('You are no longer authorized to submit work for this assignment.');
+    }
+    const safeFileName = file.name.normalize('NFKC')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .replace(/^\.+/, '')
+      .slice(-100) || 'submission.pdf';
+    storagePath = `${user.id}/${assignmentId}/${crypto.randomUUID()}-${safeFileName}`;
+    const { error: uploadError } = await supabase.storage
+      .from('submission-files')
+      .upload(storagePath, file, { contentType: 'application/pdf', upsert: false });
+    if (uploadError) throw uploadError;
+
+    const { error: submitError } = await supabase.rpc('submit_assignment', {
+      p_assignment_id: assignmentId,
+      p_file_url: storagePath,
+    });
+    if (submitError) throw submitError;
+
+    await loadAssignments();
+    showToast('Your completed PDF has been submitted for review.');
+  } catch (error) {
+    console.error('Unable to submit assignment work.', error);
+    if (storagePath) {
+      const { error: cleanupError } = await supabase.storage
+        .from('submission-files')
+        .remove([storagePath]);
+      if (cleanupError) console.error('Unable to remove the failed submission upload.', cleanupError);
+    }
+    showToast(error.message || 'The submission could not be uploaded.');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function downloadSubmission(assignmentId) {
+  if (!requireSupabase()) return;
+  const assignment = assignments.find((item) => item.id === assignmentId);
+  const submission = assignment?.latestSubmission;
+  if (!assignment || !submission || (user?.id !== assignment.user_id && user?.id !== assignment.accepted_by)) {
+    showToast('Only the assignment owner and assigned student can download this submission.');
+    return;
+  }
+  const { data, error } = await supabase.storage
+    .from('submission-files')
+    .createSignedUrl(submission.file_url, 60, { download: submission.fileName });
+  if (error) {
+    console.error('Unable to create a submission download link.', error);
+    showToast(error.message || 'The submitted PDF could not be opened.');
+    return;
+  }
+  const link = document.createElement('a');
+  link.href = data.signedUrl;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.click();
+}
+
+async function reviewSubmission(submissionId, approved, button) {
+  if (!requireSupabase()) return;
+  button.disabled = true;
+  try {
+    const { error } = await supabase.rpc('review_assignment_submission', {
+      p_submission_id: submissionId,
+      p_approved: approved,
+    });
+    if (error) throw error;
+    await loadAssignments();
+    showToast(approved ? 'Submission approved. The assignment is complete.' : 'Revision requested. The student can upload a new PDF.');
+  } catch (error) {
+    console.error('Unable to review assignment submission.', error);
+    showToast(error.message || 'The submission could not be reviewed.');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function handleAuthSubmit(form) {
+  if (!requireSupabase()) return;
+
+  const values = new FormData(form);
+  const mode = form.dataset.mode;
+  const email = String(values.get('email') || '').trim();
+  const password = String(values.get('password') || '');
+  const confirmation = String(values.get('confirmPassword') || '');
+  const submitButton = form.querySelector('button[type="submit"]');
+  submitButton.disabled = true;
+
+  try {
+    if (mode === 'signup') {
+      const name = String(values.get('name') || '').trim();
+      if (password.length < 8) throw new Error('Please use a password with at least 8 characters.');
+      if (password !== confirmation) throw new Error('The passwords do not match.');
+      const { data, error } = await supabase.auth.signUp({
+        email,
+        password,
+        options: {
+          data: { full_name: name },
+          emailRedirectTo: `${window.location.origin}${window.location.pathname}`,
+        },
+      });
+      if (error) throw error;
+      if (data.session && data.user) {
+        await loadProfile(data.user);
+        showToast(`Welcome to ASSIGNLY, ${name.split(' ')[0]}!`);
+        navigate('dashboard');
+      } else {
+        showToast('Your account was created. Check your email to verify it, then log in.');
+        navigate('login');
+      }
+    } else if (mode === 'login') {
+      setRememberSession(values.get('remember') === 'on');
+      const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+      if (error) throw error;
+      await loadProfile(data.user);
+      showToast(`Welcome back, ${user.name.split(' ')[0]}!`);
+      navigate('dashboard');
+    } else if (mode === 'forgot-password') {
+      const { error } = await supabase.auth.resetPasswordForEmail(email, {
+        redirectTo: `${window.location.origin}${window.location.pathname}`,
+      });
+      if (error) throw error;
+      showToast('If an account exists for that email, a password reset link is on its way.');
+      navigate('login');
+    } else if (mode === 'reset-password') {
+      if (password.length < 8) throw new Error('Please use a password with at least 8 characters.');
+      if (password !== confirmation) throw new Error('The passwords do not match.');
+      const { data, error } = await supabase.auth.updateUser({ password });
+      if (error) throw error;
+      if (!data.user) throw new Error('The password was not updated. Please request a new reset link.');
+      await loadProfile(data.user);
+      showToast('Your password has been updated.');
+      navigate('dashboard');
+    }
+  } catch (error) {
+    console.error('Authentication request failed.', error);
+    showToast(error.message || 'Authentication failed. Please try again.');
+  } finally {
+    submitButton.disabled = false;
+  }
+}
+
+async function signInWithGoogle(button) {
+  if (!requireSupabase()) return;
+  button.disabled = true;
+  try {
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: { redirectTo: `${window.location.origin}${window.location.pathname}` },
+    });
+    if (error) throw error;
+  } catch (error) {
+    console.error('Google sign-in failed.', error);
+    showToast(error.message || 'Google sign-in could not be started.');
+    button.disabled = false;
+  }
+}
+
+async function signOut() {
+  if (!requireSupabase()) return;
+  const { error } = await supabase.auth.signOut();
+  if (error) {
+    console.error('Sign-out failed.', error);
+    showToast(error.message || 'Could not sign out. Please try again.');
+    return;
+  }
+  user = null;
+  showToast('You have been logged out.');
+  navigate('home');
+  render();
+}
+
+async function initializeAuth() {
+  const backend = window.assignlySupabaseClient;
+  if (!backend) {
+    assignmentsLoadError = 'The Supabase browser client did not load. Check your internet connection and reload the page.';
+    authReady = true;
+    await loadAssignments();
+    return;
+  }
+
+  supabase = backend.client;
+  setRememberSession = backend.setRememberSession;
+
+  if (!supabase) {
+    if (!backend.isConfigured) {
+      assignmentsLoadError = 'Add your Supabase Project URL and anon/publishable key to supabase-config.js, then reload the page.';
+    } else {
+      assignmentsLoadError = 'Supabase could not be initialized. Check that the Project URL and public key are correct.';
+    }
+    authReady = true;
+    await loadAssignments();
+    return;
+  }
+
+  supabase.auth.onAuthStateChange((event, session) => {
+    if (event === 'INITIAL_SESSION') return;
+    if (event === 'PASSWORD_RECOVERY') {
+      authReady = true;
+      user = null;
+      navigate('reset-password');
+      return;
+    }
+    if (event === 'SIGNED_OUT') {
+      user = null;
+      authReady = true;
+      if (['dashboard', 'upload'].includes(route())) navigate('login');
+      else render();
+      void loadAssignments();
+      return;
+    }
+    if (!session?.user) return;
+
+    authReady = false;
+    queueMicrotask(async () => {
+      try {
+        await loadProfile(session.user);
+      } catch (error) {
+        console.error('Unable to load the signed-in user profile.', error);
+        showToast('You are signed in, but your profile could not be loaded. Please try again.');
+      } finally {
+        authReady = true;
+        render();
+        await loadAssignments();
+      }
+    });
+  });
+
+  const { data, error } = await supabase.auth.getSession();
+  if (error) {
+    console.error('Unable to restore the authentication session.', error);
+    showToast('Your session could not be restored. Please log in again.');
+  } else if (data.session?.user) {
+    try {
+      await loadProfile(data.session.user);
+    } catch (profileError) {
+      console.error('Unable to load the signed-in user profile.', profileError);
+      showToast('You are signed in, but your profile could not be loaded. Please try again.');
+    }
+  }
+  authReady = true;
+  render();
+  await loadAssignments();
+}
+
 function render() {
   const current = route();
   const app = document.querySelector('#app');
+  if ((current === 'dashboard' || current === 'upload') && !authReady) {
+    app.innerHTML = `<main class="content-wrap page-main"><p role="status">Checking your session…</p></main>`;
+    return;
+  }
+  if ((current === 'dashboard' || current === 'upload') && !user) {
+    navigate('login');
+    return;
+  }
   if (current === 'marketplace') app.innerHTML = marketplacePage();
-  else if (current === 'login' || current === 'signup') app.innerHTML = authPage(current);
+  else if (['login', 'signup', 'forgot-password', 'reset-password'].includes(current)) app.innerHTML = authPage(current);
   else if (current === 'upload') app.innerHTML = uploadPage();
   else if (current === 'dashboard') app.innerHTML = dashboardPage();
   else app.innerHTML = homePage();
@@ -222,6 +895,8 @@ document.addEventListener('click', (event) => {
   if (action === 'toggle-nav') {
     mobileNavOpen = !mobileNavOpen;
     document.querySelector('.main-nav')?.classList.toggle('is-open', mobileNavOpen);
+  } else if (action === 'logout') {
+    void signOut();
   } else if (action === 'save') {
     savedIds = savedIds.includes(id) ? savedIds.filter((savedId) => savedId !== id) : [...savedIds, id];
     saveStore('assignlySaved', savedIds);
@@ -237,17 +912,23 @@ document.addEventListener('click', (event) => {
     selectedSubject = 'All';
     searchQuery = '';
     marketplaceTab = 'All assignments';
+    maxPriceFilter = '';
+    deadlineFilter = '';
     render();
   } else if (action === 'toggle-filters') {
     document.querySelector('.filter-sidebar')?.classList.toggle('filters-open');
-  } else if (action === 'apply') {
-    const assignment = assignments.find((item) => item.id === id);
-    if (assignment) showToast(`Brief opened: ${assignment.title}`);
-  } else if (action === 'forgot-password') {
-    event.preventDefault();
-    showToast('Password reset is available once email services are connected.');
+  } else if (action === 'accept') {
+    void acceptAssignment(id, button);
+  } else if (action === 'download-assignment') {
+    void downloadAssignment(id);
+  } else if (action === 'download-submission') {
+    void downloadSubmission(id);
+  } else if (action === 'review-submission') {
+    void reviewSubmission(id, button.dataset.approved === 'true', button);
+  } else if (action === 'reload-assignments') {
+    void loadAssignments();
   } else if (action === 'social-login') {
-    showToast('Google sign-in will be available once authentication is connected.');
+    void signInWithGoogle(button);
   }
 });
 
@@ -264,63 +945,39 @@ document.addEventListener('input', (event) => {
 
 document.addEventListener('change', (event) => {
   if (event.target.id === 'sort-assignments') {
-    assignments.sort((first, second) => event.target.value === 'budget' ? second.budget - first.budget : second.created - first.created);
-    saveStore('assignlyAssignments', assignments);
+    assignmentSort = event.target.value;
     render();
-  } else if (event.target.dataset.action === 'file-upload') {
+  } else if (event.target.id === 'filter-price') {
+    maxPriceFilter = event.target.value;
+    render();
+  } else if (event.target.id === 'filter-deadline') {
+    deadlineFilter = event.target.value;
+    render();
+  } else if (['file-upload', 'submission-file'].includes(event.target.dataset.action)) {
     const file = event.target.files[0];
-    if (file && file.size > 10 * 1024 * 1024) {
+    if (file && (file.type !== 'application/pdf' || !file.name.toLowerCase().endsWith('.pdf'))) {
       event.target.value = '';
-      showToast('That file is over 10 MB. Please choose a smaller brief.');
+      showToast('Only PDF files are accepted.');
+    } else if (file && file.size > 10 * 1024 * 1024) {
+      event.target.value = '';
+      showToast('That file is over 10 MB. Please choose a smaller PDF.');
     } else if (file) {
-      event.target.closest('.upload-dropzone').querySelector('strong').textContent = file.name;
+      const dropzone = event.target.closest('.upload-dropzone');
+      if (dropzone) dropzone.querySelector('strong').textContent = file.name;
+      else event.target.closest('label').firstChild.textContent = `Completed PDF · ${file.name}`;
     }
   }
 });
 
-document.addEventListener('submit', (event) => {
+document.addEventListener('submit', async (event) => {
   event.preventDefault();
   const form = event.target;
   if (form.id === 'auth-form') {
-    const values = new FormData(form);
-    const password = String(values.get('password') || '');
-    if (password.length < 8) {
-      showToast('Please use a password with at least 8 characters.');
-      return;
-    }
-    if (route() === 'signup') {
-      const name = String(values.get('name') || '').trim();
-      const email = String(values.get('email') || '').trim();
-      if (!name || !email) return;
-      user = { name, email };
-      saveStore('assignlyUser', user);
-      showToast(`Welcome to ASSIGNLY, ${name.split(' ')[0]}!`);
-    } else {
-      const email = String(values.get('email') || '').trim();
-      if (user.email && email.toLowerCase() !== user.email.toLowerCase()) {
-        showToast('This demo keeps one profile in your browser. Try your saved email or create a new account.');
-        return;
-      }
-      showToast(`Welcome back, ${user.name.split(' ')[0]}!`);
-    }
-    navigate('dashboard');
+    await handleAuthSubmit(form);
   } else if (form.id === 'upload-form') {
-    const values = new FormData(form);
-    const title = String(values.get('title') || '').trim();
-    const subject = String(values.get('subject') || '');
-    const level = String(values.get('level') || '');
-    const description = String(values.get('description') || '').trim();
-    const budget = Number(values.get('budget'));
-    const due = String(values.get('due') || '');
-    if (!title || !subject || !level || !description || !Number.isFinite(budget) || budget <= 0 || !due) {
-      showToast('Please fill in each required field with a valid budget.');
-      return;
-    }
-    const item = { id: `a${Date.now()}`, title, subject, level, description, budget, due, postedBy: user.name, tag: 'New assignment', accent: ['lavender', 'mint', 'peach'][assignments.length % 3], created: Date.now() };
-    assignments = [item, ...assignments];
-    saveStore('assignlyAssignments', assignments);
-    showToast('Your assignment is live in the marketplace.');
-    navigate('dashboard');
+    await handleUploadSubmit(form);
+  } else if (form.matches('.submission-form')) {
+    await submitAssignmentFile(form);
   }
 });
 
@@ -342,4 +999,5 @@ window.addEventListener('hashchange', () => {
   mobileNavOpen = false;
   render();
 });
-render();
+void initializeAuth();
+})();
